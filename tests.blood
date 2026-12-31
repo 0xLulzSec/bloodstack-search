@@ -87,6 +87,20 @@ test "prefix expansion" {
     assert idx.search(query("r").prefix(true)).total == 0
 }
 
+test "regression ERR-20261231-001: scoped prefix expansion arity" {
+    // expand() must call prefix_walk with scope_size + work budget;
+    // a stale 6-argument call site broke blood check at befc0d4.
+    let idx = Index.new()
+    let _ = idx.add(doc("a1", "Ranking guide", "ranking signals")
+        .with_field("tenant", "a"))
+    let _ = idx.add(doc("b1", "Rankings secret", "rankings hidden")
+        .with_field("tenant", "b"))
+    let scoped = idx.search_scoped(field("tenant", "a"),
+        query("rank").prefix(true))
+    assert ids(scoped) == "a1"
+    assert idx.search(query("rank").prefix(true)).total == 2
+}
+
 test "fuzzy expansion" {
     let idx = sample()
     assert idx.search(query("serch")).total == 0
@@ -756,11 +770,11 @@ test "negative: scoped expansion not crowded out by other tenant" {
         if i < 10 { body.push("pref0${i} ") } else { body.push("pref${i} ") }
         i = i + 1
     }
-    let letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let letters = ["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z","0","1","2","3","4","5","6","7","8","9"]
     i = 0
     loop {
         if i >= 36 { break }
-        body.push("searc${letters[i..i + 1]} ")
+        body.push("searc${letters[i]} ")
         i = i + 1
     }
     let _ = idx.add(doc("b1", "other", body).with_field("tenant", "b").with_field("kind", "hidden"))
@@ -1231,11 +1245,11 @@ test "negative: expansion cap fairness by coverage" {
         if i < 10 { body.push("pref0${i} ") } else { body.push("pref${i} ") }
         i = i + 1
     }
-    let letters = "abcdefgijklmnopqrstuvwxyz0123456789"
+    let letters = ["a","b","c","d","e","f","g","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z","0","1","2","3","4","5","6","7","8","9"]
     i = 0
     loop {
         if i >= 32 { break }
-        body.push("searc${letters[i..i + 1]} ")
+        body.push("searc${letters[i]} ")
         i = i + 1
     }
     let _ = idx.add(doc("attacker", "x", body).with_field("tenant", "b"))
