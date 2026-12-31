@@ -12,19 +12,36 @@ namespace bloodstack_search
 //   score += weight * idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))
 // Defaults are k1 = 1.2 and b = 0.75.
 //
-// Query terms can expand by prefix (weight 0.75) and by edit distance
-// (weight 1 / (1 + distance)); each expansion is capped at 32 terms so
-// a short prefix over a large vocabulary stays bounded. Filters are
-// exact field/value matches combined with AND. Facets count field
-// values over the full matched set, before limit and offset apply.
-//
-// Persistence is JSON holding the documents and ranking parameters;
-// loading rebuilds the postings from the documents, so a stored file
-// can never disagree with the index built from it.
+// Hardening (untrusted documents/queries): every size that drives work
+// is capped by a public MAX_* constant. The infallible `search` clamps
+// to those caps deterministically (fail-closed for invalid filters);
+// `search_checked` rejects over-limit input instead. `search_scoped` /
+// `suggest_scoped` force a caller-supplied tenant/ACL filter that the
+// query itself cannot remove. Persistence v2 carries a BLAKE3 checksum
+// over the canonical payload, `save` writes atomically, and `load`
+// reads with a byte bound; legacy v1 files (no checksum) still load.
 
 pub const TITLE_WEIGHT: u64 = 3
 pub const MAX_EXPANSIONS: u64 = 32
-pub const FORMAT_VERSION: u64 = 1
+pub const FORMAT_VERSION: u64 = 2
+
+pub const MAX_QUERY_BYTES: u64 = 4096
+pub const MAX_QUERY_TERMS: u64 = 32
+pub const MAX_FILTERS: u64 = 16
+pub const MAX_FACET_FIELDS: u64 = 16
+pub const MAX_LIMIT: u64 = 1000
+pub const MAX_FUZZY: u64 = 2
+pub const MAX_SUGGEST_LIMIT: u64 = 100
+pub const MAX_DOCS: u64 = 100000
+pub const MAX_DOCUMENT_BYTES: u64 = 1048576
+pub const MAX_TITLE_BYTES: u64 = 65536
+pub const MAX_ID_BYTES: u64 = 256
+pub const MAX_FIELD_NAME_BYTES: u64 = 128
+pub const MAX_FIELD_VALUE_BYTES: u64 = 16384
+pub const MAX_FIELDS_PER_DOCUMENT: u64 = 64
+pub const MAX_TOKEN_BYTES: u64 = 128
+pub const MAX_INDEX_JSON_BYTES: u64 = 67108864
+pub const MAX_K1: f64 = 10.0
 
 @derive(std.Json)
 pub struct Field {
@@ -90,6 +107,7 @@ pub struct Query {
     pub offset: u64
     pub prefix: bool
     // Maximum edit distance for fuzzy expansion; 0 turns it off.
+    // Values above MAX_FUZZY are clamped by the builder and by search.
     pub fuzzy: u64
     // Every filter must match (AND). Field names and values compare
     // case-insensitively for ASCII letters.
@@ -113,21 +131,69 @@ pub fn query(text: str) -> Query {
     }
 }
 
-pub fn Query.limit(move q: Query, limit: u64) -> Query { q.limit = limit; q }
+pub fn Query.limit(move q: Query, limit: u64) -> Query {
+    q.limit = if limit > MAX_LIMIT { MAX_LIMIT } else { limit }
+    q
+}
 pub fn Query.offset(move q: Query, offset: u64) -> Query { q.offset = offset; q }
 pub fn Query.prefix(move q: Query, on: bool) -> Query { q.prefix = on; q }
-pub fn Query.fuzzy(move q: Query, max_edits: u64) -> Query { q.fuzzy = max_edits; q }
+pub fn Query.fuzzy(move q: Query, max_edits: u64) -> Query {
+    q.fuzzy = if max_edits > MAX_FUZZY { MAX_FUZZY } else { max_edits }
+    q
+}
 pub fn Query.require_all(move q: Query, on: bool) -> Query { q.require_all = on; q }
 
 pub fn Query.filter(move q: Query, name: str, value: str) -> Query {
-    q.filters.push(field(name, value))
+    if q.filters.len() < MAX_FILTERS { q.filters.push(field(name, value)) }
     q
 }
 
 pub fn Query.facet(move q: Query, name: str) -> Query {
-    q.facet_fields.push(name.clone())
+    if q.facet_fields.len() < MAX_FACET_FIELDS { q.facet_fields.push(name.clone()) }
     q
 }
+
+// ---------- validation helpers ----------
+
+fn has_control(s: str, allow_tab: bool) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if (b < 32 && !(allow_tab && b == 9)) || b == 127 { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn valid_field(f: Field) -> bool {
+    !f.name.is_empty() && f.name.trim() == f.name && f.name.len() <= MAX_FIELD_NAME_BYTES
+        && !has_control(f.name, false)
+        && !f.value.trim().is_empty() && f.value.len() <= MAX_FIELD_VALUE_BYTES
+        && !has_control(f.value, true)
+}
+
+// Full document validation, run before any index mutation so a rejected
+// add/replace/add_all leaves the index exactly as it was.
+pub fn validate_document(d: Document) -> Result<bool, str> {
+    if d.id.trim().is_empty() { return .Err("document id is empty") }
+    if d.id.trim() != d.id { return .Err("document id has leading/trailing whitespace") }
+    if d.id.len() > MAX_ID_BYTES { return .Err("document id is too long") }
+    if has_control(d.id, false) { return .Err("document id contains control characters") }
+    if d.title.len() > MAX_TITLE_BYTES { return .Err("document title is too long") }
+    if d.fields.len() > MAX_FIELDS_PER_DOCUMENT { return .Err("document has too many fields") }
+    let total = d.id.len() + d.title.len() + d.body.len()
+    if total > MAX_DOCUMENT_BYTES { return .Err("document is too large") }
+    for f in d.fields {
+        if !valid_field(f) { return .Err("document field is invalid or too large") }
+        total = total + f.name.len() + f.value.len()
+        if total > MAX_DOCUMENT_BYTES { return .Err("document is too large") }
+    }
+    .Ok(true)
+}
+
+fn valid_k1(k1: f64) -> bool { k1 > 0.0 && k1 <= MAX_K1 }
+fn valid_b(b: f64) -> bool { b >= 0.0 && b <= 1.0 }
 
 // ---------- tokenizer ----------
 
@@ -144,13 +210,56 @@ pub fn lower_ascii(s: str) -> str {
 }
 
 fn is_token_byte(b: u8) -> bool {
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
 }
 
-// Lowercase (ASCII) and split on anything that is not a letter, digit,
-// or non-ASCII byte. Non-ASCII text stays in tokens byte for byte, so
-// UTF-8 words index and search as whole tokens; case folding and edit
-// distance are ASCII-oriented. No stemming is applied.
+// Latin-1 supplement letters (UTF-8 lead 0xC3) fold to their ASCII base,
+// so composed "café", decomposed "cafe + U+0301", and "cafe" are one
+// term. Returns 0 for the two non-letters (× ÷), which then separate.
+fn latin1_base(second: u8) -> u8 {
+    if second >= 128 && second <= 133 { return 97 }
+    if second == 134 { return 97 }
+    if second == 135 { return 99 }
+    if second >= 136 && second <= 139 { return 101 }
+    if second >= 140 && second <= 143 { return 105 }
+    if second == 144 { return 100 }
+    if second == 145 { return 110 }
+    if second >= 146 && second <= 150 { return 111 }
+    if second == 152 { return 111 }
+    if second >= 153 && second <= 156 { return 117 }
+    if second == 157 { return 121 }
+    if second == 158 { return 116 }
+    if second == 159 { return 115 }
+    if second >= 160 && second <= 165 { return 97 }
+    if second == 166 { return 97 }
+    if second == 167 { return 99 }
+    if second >= 168 && second <= 171 { return 101 }
+    if second >= 172 && second <= 175 { return 105 }
+    if second == 176 { return 100 }
+    if second == 177 { return 110 }
+    if second >= 178 && second <= 182 { return 111 }
+    if second == 184 { return 111 }
+    if second >= 185 && second <= 188 { return 117 }
+    if second == 189 { return 121 }
+    if second == 190 { return 116 }
+    if second == 191 { return 121 }
+    0
+}
+
+fn utf8_len(lead: u8) -> u64 {
+    if lead >= 240 { return 4 }
+    if lead >= 224 { return 3 }
+    2
+}
+
+// Lowercase (ASCII + Latin-1 base folding) and split on anything that
+// is not a letter or digit. Other non-ASCII sequences stay in tokens
+// byte for byte. Zero-width characters (U+200B/C/D, U+FEFF) and
+// combining diacritics (U+0300..U+036F) are dropped inside tokens, so
+// they cannot split or disguise a term. Tokens are truncated at
+// MAX_TOKEN_BYTES output bytes (whole UTF-8 sequences only), bounding
+// vocabulary entry size; documents and queries truncate identically.
+// No stemming is applied.
 pub fn tokenize(text: str) -> Vec<str> {
     let out = Vec.new<str>()
     let buf = std.bytes.Bytes.new()
@@ -159,12 +268,41 @@ pub fn tokenize(text: str) -> Vec<str> {
         if i >= text.len() { break }
         let b = text.byte(i)
         if is_token_byte(b) {
-            if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
-        } else if !buf.is_empty() {
-            out.push(buf.to_str() ?? "")
-            buf.clear()
+            if buf.len() < MAX_TOKEN_BYTES {
+                if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+            }
+            i = i + 1
+        } else if b == 195 && i + 1 < text.len() {
+            let base = latin1_base(text.byte(i + 1))
+            if base == 0 {
+                if !buf.is_empty() { out.push(buf.to_str() ?? ""); buf.clear() }
+            } else if buf.len() < MAX_TOKEN_BYTES {
+                buf.push_byte(base)
+            }
+            i = i + 2
+        } else if i + 1 < text.len() && ((b == 204) || (b == 205 && text.byte(i + 1) <= 175)) {
+            // Combining diacritical mark: drop, keep the token open.
+            i = i + 2
+        } else if b == 226 && i + 2 < text.len() && text.byte(i + 1) == 128
+            && (text.byte(i + 2) == 139 || text.byte(i + 2) == 140 || text.byte(i + 2) == 141) {
+            i = i + 3
+        } else if b == 239 && i + 2 < text.len() && text.byte(i + 1) == 187 && text.byte(i + 2) == 191 {
+            i = i + 3
+        } else if b >= 128 {
+            let n = utf8_len(b)
+            if buf.len() + n <= MAX_TOKEN_BYTES && i + n <= text.len() {
+                let k: u64 = 0
+                loop {
+                    if k >= n { break }
+                    buf.push_byte(text.byte(i + k))
+                    k = k + 1
+                }
+            }
+            i = i + n
+        } else {
+            if !buf.is_empty() { out.push(buf.to_str() ?? ""); buf.clear() }
+            i = i + 1
         }
-        i = i + 1
     }
     if !buf.is_empty() { out.push(buf.to_str() ?? "") }
     out
@@ -180,18 +318,31 @@ pub fn is_stopword(term: str) -> bool {
     false
 }
 
+fn bounded_text(text: str) -> str {
+    if text.len() <= MAX_QUERY_BYTES { return text.clone() }
+    text[0..text.floor_char_boundary(MAX_QUERY_BYTES)].clone()
+}
+
 fn query_terms(text: str, drop_stopwords: bool) -> Vec<str> {
     let out = Vec.new<str>()
-    for t in tokenize(text) {
+    for t in tokenize(bounded_text(text)) {
         if drop_stopwords && is_stopword(t) { continue }
-        if !out.contains(t) { out.push(t.clone()) }
+        if !out.contains(t) {
+            out.push(t.clone())
+            if out.len() >= MAX_QUERY_TERMS { break }
+        }
     }
     out
 }
 
-// Levenshtein distance over bytes, exact (no cap shortcuts beyond the
-// length-difference check callers apply before calling).
+// Levenshtein distance over bytes, exact.
 pub fn edit_distance(a: str, b: str) -> u64 {
+    edit_distance_capped(a, b, a.len() + b.len())
+}
+
+// Distance, but stops as soon as every cell in a row exceeds `cap`
+// (returns cap + 1). Fuzzy expansion only needs to know "within cap".
+fn edit_distance_capped(a: str, b: str, cap: u64) -> u64 {
     let n = a.len()
     let m = b.len()
     if n == 0 { return m }
@@ -208,6 +359,7 @@ pub fn edit_distance(a: str, b: str) -> u64 {
         if i > n { break }
         let cur = Vec.new<u64>()
         cur.push(i)
+        let row_min = i
         let k: u64 = 1
         loop {
             if k > m { break }
@@ -216,9 +368,12 @@ pub fn edit_distance(a: str, b: str) -> u64 {
             let ins = cur[k - 1] + 1
             let sub = prev[k - 1] + cost
             let best = if del < ins { del } else { ins }
-            cur.push(if sub < best { sub } else { best })
+            let cell = if sub < best { sub } else { best }
+            if cell < row_min { row_min = cell }
+            cur.push(cell)
             k = k + 1
         }
+        if row_min > cap { return cap + 1 }
         prev = cur
         i = i + 1
     }
@@ -239,15 +394,25 @@ pub struct Index {
     doc_len: Vec<u64>
     postings: Map<str, Vec<Posting>>
     total_len: u64
+    // Public for compatibility/inspection, but search always uses the
+    // validated effective values below: assigning NaN/inf/out-of-range
+    // here cannot poison scores, and toggling `stopwords` after
+    // construction cannot desync queries from postings (the snapshot
+    // taken at construction governs both). Use try_with_params /
+    // with_params to set them, and k1_value()/b_value()/
+    // stopwords_enabled() to read the effective values.
     pub k1: f64
     pub b: f64
     pub stopwords: bool
+    indexed_stopwords: bool
 }
 
 pub fn Index.new() -> Index {
     Index.with_params(1.2, 0.75, true)
 }
 
+// Invalid parameters (NaN, infinite, k1 outside (0, MAX_K1], b outside
+// [0, 1]) fall back to the defaults, as before.
 pub fn Index.with_params(k1: f64, b: f64, stopwords: bool) -> Index {
     Index {
         docs: Vec.new<Document>(),
@@ -255,11 +420,23 @@ pub fn Index.with_params(k1: f64, b: f64, stopwords: bool) -> Index {
         doc_len: Vec.new<u64>(),
         postings: Map.new<str, Vec<Posting>>(),
         total_len: 0,
-        k1: if k1 > 0.0 { k1 } else { 1.2 },
-        b: if b >= 0.0 && b <= 1.0 { b } else { 0.75 },
+        k1: if valid_k1(k1) { k1 } else { 1.2 },
+        b: if valid_b(b) { b } else { 0.75 },
         stopwords: stopwords,
+        indexed_stopwords: stopwords,
     }
 }
+
+// Strict constructor: invalid parameters are an error, never a default.
+pub fn Index.try_with_params(k1: f64, b: f64, stopwords: bool) -> Result<Index, str> {
+    if !valid_k1(k1) { return .Err("k1 must be finite and in (0, 10]") }
+    if !valid_b(b) { return .Err("b must be finite and in [0, 1]") }
+    .Ok(Index.with_params(k1, b, stopwords))
+}
+
+pub fn Index.k1_value(idx: Index) -> f64 { if valid_k1(idx.k1) { idx.k1 } else { 1.2 } }
+pub fn Index.b_value(idx: Index) -> f64 { if valid_b(idx.b) { idx.b } else { 0.75 } }
+pub fn Index.stopwords_enabled(idx: Index) -> bool { idx.indexed_stopwords }
 
 pub fn Index.doc_count(idx: Index) -> u64 { idx.docs.len() }
 pub fn Index.term_count(idx: Index) -> u64 { idx.postings.len() }
@@ -297,16 +474,23 @@ fn add_tokens(mut tf: Map<str, u64>, tokens: Vec<str>, weight: u64, drop_stopwor
 
 fn weighted_terms(idx: Index, d: Document) -> Map<str, u64> {
     let tf = Map.new<str, u64>()
-    add_tokens(mut tf, tokenize(d.title), TITLE_WEIGHT, idx.stopwords)
-    add_tokens(mut tf, tokenize(d.body), 1, idx.stopwords)
-    for f in d.fields { add_tokens(mut tf, tokenize(f.value), 1, idx.stopwords) }
+    add_tokens(mut tf, tokenize(d.title), TITLE_WEIGHT, idx.indexed_stopwords)
+    add_tokens(mut tf, tokenize(d.body), 1, idx.indexed_stopwords)
+    for f in d.fields { add_tokens(mut tf, tokenize(f.value), 1, idx.indexed_stopwords) }
     tf
 }
 
 // Add a document. Re-adding an existing id replaces that document.
-// An empty id is an error and leaves the index unchanged.
+// Validation runs before any mutation, so a rejected document (empty
+// or padded/control/over-long id, oversized title/body/fields, empty
+// field name/value, or a full index) leaves the index unchanged —
+// including the previous version of a replaced id.
 pub fn Index.add(mut idx: Index, d: Document) -> Result<u64, str> {
-    if d.id.trim().is_empty() { return .Err("document id is empty") }
+    let checked = validate_document(d)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    if !idx.contains(d.id) && idx.docs.len() >= MAX_DOCS {
+        return .Err("index is full (MAX_DOCS)")
+    }
     if idx.contains(d.id) { idx.remove(d.id) }
     let tf = weighted_terms(idx, d)
     let position = idx.docs.len()
@@ -324,21 +508,44 @@ pub fn Index.add(mut idx: Index, d: Document) -> Result<u64, str> {
     .Ok(position)
 }
 
+// Atomic batch add: every document is validated and capacity-checked
+// before anything mutates, then the batch is applied to a rebuilt
+// copy and swapped in only on success. A failing batch leaves the
+// index exactly as it was. Duplicate ids within the batch keep the
+// established replace semantics (last wins) and still count as added.
 pub fn Index.add_all(mut idx: Index, docs: Vec<Document>) -> Result<u64, str> {
-    let added: u64 = 0
+    if docs.len() > MAX_DOCS { return .Err("batch exceeds MAX_DOCS") }
+    let fresh_ids = Map.new<str, u64>()
     for d in docs {
-        let r = idx.add(d)
-        if r is .Err(msg) { return .Err(msg.clone()) }
-        added = added + 1
+        let checked = validate_document(d)
+        if checked is .Err(msg) { return .Err(msg.clone()) }
+        if !idx.contains(d.id) { fresh_ids.insert(d.id.clone(), 1) }
     }
-    .Ok(added)
+    if idx.docs.len() + fresh_ids.len() > MAX_DOCS {
+        return .Err("index is full (MAX_DOCS)")
+    }
+    let fresh = Index.with_params(idx.k1_value(), idx.b_value(), idx.indexed_stopwords)
+    for d in idx.docs {
+        let r = fresh.add(d)
+        if r is .Err(msg) { return .Err(msg.clone()) }
+    }
+    for d in docs {
+        let r = fresh.add(d)
+        if r is .Err(msg) { return .Err(msg.clone()) }
+    }
+    idx.docs = fresh.docs
+    idx.ids = fresh.ids
+    idx.doc_len = fresh.doc_len
+    idx.postings = fresh.postings
+    idx.total_len = fresh.total_len
+    .Ok(docs.len())
 }
 
 // Remove by id. Rebuilds postings from the remaining documents, which
 // keeps every statistic exact; cost is linear in the corpus.
 pub fn Index.remove(mut idx: Index, id: str) -> bool {
     if !idx.contains(id) { return false }
-    let fresh = Index.with_params(idx.k1, idx.b, idx.stopwords)
+    let fresh = Index.with_params(idx.k1_value(), idx.b_value(), idx.indexed_stopwords)
     for d in idx.docs {
         if d.id != id {
             let _ = fresh.add(d)
@@ -361,25 +568,75 @@ pub fn Index.clear(mut idx: Index) {
 }
 
 // Vocabulary terms starting with `prefix`, most frequent first, then
-// alphabetical. Handy for search-as-you-type suggestions.
+// alphabetical. Handy for search-as-you-type suggestions. The limit is
+// clamped to MAX_SUGGEST_LIMIT and only that many candidates are ever
+// retained while scanning the vocabulary (no full sort of matches).
 pub fn Index.suggest(idx: Index, prefix: str, limit: u64) -> Vec<str> {
+    idx.suggest_inner(prefix, limit, .None)
+}
+
+// Scoped suggest: only terms occurring in documents that pass the
+// scope filter, ranked by frequency within that scope. A tenant
+// cannot use suggestions as an oracle for another tenant's vocabulary.
+// An invalid scope yields no suggestions (fail closed).
+pub fn Index.suggest_scoped(idx: Index, scope: Field, prefix: str, limit: u64) -> Vec<str> {
+    if !valid_field(scope) { return Vec.new<str>() }
+    idx.suggest_inner(prefix, limit, .Some(scope))
+}
+
+fn Index.suggest_inner(idx: Index, prefix: str, limit: u64, scope: Option<Field>) -> Vec<str> {
     let terms = query_terms(prefix, false)
-    if terms.is_empty() || limit == 0 { return Vec.new<str>() }
+    let cap = if limit > MAX_SUGGEST_LIMIT { MAX_SUGGEST_LIMIT } else { limit }
+    if terms.is_empty() || cap == 0 { return Vec.new<str>() }
     let head = terms[0]
-    let found = Vec.new<str>()
-    idx.postings.for_each({ term, _list =>
-        if term.starts_with(head) { found.push(term.clone()) }
+    // Allowed documents under the scope, computed once.
+    let allowed = Vec.new<bool>()
+    if scope is .Some(scope_field) {
+        for d in idx.docs { allowed.push(passes_filters(d, [scope_field.clone()])) }
+    }
+    let best_terms = Vec.new<str>()
+    let best_df = Vec.new<u64>()
+    idx.postings.for_each({ term, list =>
+        if term.starts_with(head) {
+            let df: u64 = 0
+            if allowed.is_empty() {
+                df = list.len()
+            } else {
+                for posting in list { if allowed[posting.doc] { df = df + 1 } }
+            }
+            if df > 0 {
+                // Bounded insertion, best (df desc, term asc) first.
+                let at = best_terms.len()
+                let i: u64 = 0
+                loop {
+                    if i >= best_terms.len() { break }
+                    if df > best_df[i] || (df == best_df[i] && term < best_terms[i]) {
+                        at = i
+                        break
+                    }
+                    i = i + 1
+                }
+                if at < cap {
+                    best_terms.push("")
+                    best_df.push(0)
+                    let j = best_terms.len() - 1
+                    loop {
+                        if j <= at { break }
+                        best_terms[j] = best_terms[j - 1].clone()
+                        best_df[j] = best_df[j - 1]
+                        j = j - 1
+                    }
+                    best_terms[at] = term.clone()
+                    best_df[at] = df
+                    if best_terms.len() > cap {
+                        best_terms = best_terms.slice(0, cap)
+                        best_df = best_df.slice(0, cap)
+                    }
+                }
+            }
+        }
     })
-    found.sort_by({ x, y =>
-        let df_x = idx.document_frequency(x)
-        let df_y = idx.document_frequency(y)
-        if df_x > df_y { return .Less }
-        if df_x < df_y { return .Greater }
-        if x < y { return .Less }
-        if x > y { return .Greater }
-        .Equal
-    })
-    if found.len() > limit { found.slice(0, limit) } else { found }
+    best_terms
 }
 
 // ---------- search ----------
@@ -395,52 +652,92 @@ fn Index.expand(idx: Index, term: str, q: Query) -> Vec<Expansion> {
         out.push(Expansion { term: term.clone(), weight: 1.0 })
     }
     if q.prefix && term.len() >= 2 {
+        // Retain only the lexicographically first MAX_EXPANSIONS
+        // matches while scanning; never materialize/sort all matches.
         let found = Vec.new<str>()
         idx.postings.for_each({ vocab, _list =>
-            if vocab != term && vocab.starts_with(term) { found.push(vocab.clone()) }
+            if vocab != term && vocab.starts_with(term) {
+                let at = found.len()
+                let i: u64 = 0
+                loop {
+                    if i >= found.len() { break }
+                    if vocab < found[i] { at = i; break }
+                    i = i + 1
+                }
+                if at < MAX_EXPANSIONS {
+                    found.push("")
+                    let j = found.len() - 1
+                    loop {
+                        if j <= at { break }
+                        found[j] = found[j - 1].clone()
+                        j = j - 1
+                    }
+                    found[at] = vocab.clone()
+                    if found.len() > MAX_EXPANSIONS { found = found.slice(0, MAX_EXPANSIONS) }
+                }
+            }
         })
-        found.sort()
-        let taken: u64 = 0
         for vocab in found {
-            if taken >= MAX_EXPANSIONS { break }
             out.push(Expansion { term: vocab.clone(), weight: 0.75 })
-            taken = taken + 1
         }
     }
-    if q.fuzzy > 0 {
-        let candidates = Vec.new<Expansion>()
+    let fuzzy = if q.fuzzy > MAX_FUZZY { MAX_FUZZY } else { q.fuzzy }
+    if fuzzy > 0 {
+        // Retain only the best MAX_EXPANSIONS by (distance, term);
+        // edit distance itself is capped so far terms exit early.
+        let best_terms = Vec.new<str>()
+        let best_dist = Vec.new<u64>()
         idx.postings.for_each({ vocab, _list =>
             if vocab != term {
                 let longer = if vocab.len() > term.len() { vocab.len() } else { term.len() }
                 let shorter = if vocab.len() < term.len() { vocab.len() } else { term.len() }
-                if longer - shorter <= q.fuzzy {
-                    let dist = edit_distance(term, vocab)
-                    if dist >= 1 && dist <= q.fuzzy {
-                        candidates.push(Expansion {
-                            term: vocab.clone(),
-                            weight: 1.0 / (1.0 + dist.to_f64()),
-                        })
+                if longer - shorter <= fuzzy {
+                    let dist = edit_distance_capped(term, vocab, fuzzy)
+                    if dist >= 1 && dist <= fuzzy {
+                        let at = best_terms.len()
+                        let i: u64 = 0
+                        loop {
+                            if i >= best_terms.len() { break }
+                            if dist < best_dist[i]
+                                || (dist == best_dist[i] && vocab < best_terms[i]) {
+                                at = i
+                                break
+                            }
+                            i = i + 1
+                        }
+                        if at < MAX_EXPANSIONS {
+                            best_terms.push("")
+                            best_dist.push(0)
+                            let j = best_terms.len() - 1
+                            loop {
+                                if j <= at { break }
+                                best_terms[j] = best_terms[j - 1].clone()
+                                best_dist[j] = best_dist[j - 1]
+                                j = j - 1
+                            }
+                            best_terms[at] = vocab.clone()
+                            best_dist[at] = dist
+                            if best_terms.len() > MAX_EXPANSIONS {
+                                best_terms = best_terms.slice(0, MAX_EXPANSIONS)
+                                best_dist = best_dist.slice(0, MAX_EXPANSIONS)
+                            }
+                        }
                     }
                 }
             }
         })
-        // Closest first (highest weight), then alphabetical.
-        candidates.sort_by({ x, y =>
-            if x.weight > y.weight { return .Less }
-            if x.weight < y.weight { return .Greater }
-            if x.term < y.term { return .Less }
-            if x.term > y.term { return .Greater }
-            .Equal
-        })
-        let taken: u64 = 0
-        for candidate in candidates {
-            if taken >= MAX_EXPANSIONS { break }
+        let i: u64 = 0
+        loop {
+            if i >= best_terms.len() { break }
             let already = false
-            for e in out { if e.term == candidate.term { already = true } }
+            for e in out { if e.term == best_terms[i] { already = true } }
             if !already {
-                out.push(candidate.clone())
-                taken = taken + 1
+                out.push(Expansion {
+                    term: best_terms[i].clone(),
+                    weight: 1.0 / (1.0 + best_dist[i].to_f64()),
+                })
             }
+            i = i + 1
         }
     }
     out
@@ -448,10 +745,12 @@ fn Index.expand(idx: Index, term: str, q: Query) -> Vec<Expansion> {
 
 fn passes_filters(d: Document, filters: Vec<Field>) -> bool {
     for f in filters {
+        let want_name = lower_ascii(f.name)
+        let want_value = lower_ascii(f.value)
         let ok = false
         for own in d.fields {
-            if lower_ascii(own.name) == lower_ascii(f.name)
-                && lower_ascii(own.value) == lower_ascii(f.value) {
+            if lower_ascii(own.name) == want_name
+                && lower_ascii(own.value) == want_value {
                 ok = true
             }
         }
@@ -472,23 +771,106 @@ fn bm25_tf(k1: f64, b: f64, tf: u64, doc_len: u64, avg_len: f64) -> f64 {
     f * (k1 + 1.0) / (f + k1 * (1.0 - b + b * ratio))
 }
 
+// Strict query validation for search_checked: over-limit input is an
+// error there, while plain `search` clamps it (see below).
+pub fn validate_query(q: Query) -> Result<bool, str> {
+    if q.text.len() > MAX_QUERY_BYTES { return .Err("query text is too long") }
+    if q.limit > MAX_LIMIT { return .Err("query limit exceeds MAX_LIMIT") }
+    if q.fuzzy > MAX_FUZZY { return .Err("query fuzzy exceeds MAX_FUZZY") }
+    if q.filters.len() > MAX_FILTERS { return .Err("query has too many filters") }
+    if q.facet_fields.len() > MAX_FACET_FIELDS { return .Err("query has too many facet fields") }
+    for f in q.filters {
+        if !valid_field(f) { return .Err("query filter is invalid or too large") }
+    }
+    for name in q.facet_fields {
+        if name.trim().is_empty() || name.len() > MAX_FIELD_NAME_BYTES || has_control(name, false) {
+            return .Err("query facet field is invalid")
+        }
+    }
+    .Ok(true)
+}
+
+pub fn Index.search_checked(idx: Index, q: Query) -> Result<SearchResult, str> {
+    let checked = validate_query(q)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    // Distinct non-stopword terms are what drive work; cap them too.
+    let distinct = Map.new<str, u64>()
+    for t in tokenize(q.text) {
+        if !(idx.indexed_stopwords && is_stopword(t)) { distinct.insert(t.clone(), 1) }
+    }
+    if distinct.len() > MAX_QUERY_TERMS { return .Err("query has too many terms") }
+    .Ok(idx.search(q))
+}
+
+// Scoped search: the scope filter (tenant/ACL) is forced in front of
+// the query's own filters and cannot be removed or overridden by the
+// query, so empty/stopword browsing, facets, and hits stay inside the
+// scope. An invalid scope returns an empty result (fail closed).
+// The index itself has no authz: callers serving multiple tenants
+// must use this (or one index per tenant) and must not index secrets.
+pub fn Index.search_scoped(idx: Index, scope: Field, q: Query) -> SearchResult {
+    if !valid_field(scope) {
+        return SearchResult { hits: Vec.new<Hit>(), total: 0, facets: Vec.new<Facet>() }
+    }
+    let scoped = query(q.text)
+    scoped.limit = q.limit
+    scoped.offset = q.offset
+    scoped.prefix = q.prefix
+    scoped.fuzzy = q.fuzzy
+    scoped.require_all = q.require_all
+    scoped.filters.push(scope.clone())
+    for f in q.filters {
+        if scoped.filters.len() <= MAX_FILTERS { scoped.filters.push(f.clone()) }
+    }
+    for name in q.facet_fields { scoped.facet_fields.push(name.clone()) }
+    idx.search_inner(scoped, true)
+}
+
+pub fn Index.search_scoped_checked(idx: Index, scope: Field, q: Query) -> Result<SearchResult, str> {
+    if !valid_field(scope) { return .Err("scope filter is invalid") }
+    let checked = validate_query(q)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(idx.search_scoped(scope, q))
+}
+
+// Infallible search with deterministic clamping: query bytes/terms,
+// filters, facet fields, limit, and fuzzy are capped at the MAX_*
+// constants. An invalid filter (empty/oversized name or value) fails
+// closed with an empty result rather than silently broadening.
+// An empty or stopword-only query browses every document passing the
+// filters — use search_scoped for multi-tenant data.
 pub fn Index.search(idx: Index, q: Query) -> SearchResult {
-    let terms = query_terms(q.text, idx.stopwords)
+    idx.search_inner(q, false)
+}
+
+fn Index.search_inner(idx: Index, q: Query, has_scope: bool) -> SearchResult {
+    let empty = SearchResult { hits: Vec.new<Hit>(), total: 0, facets: Vec.new<Facet>() }
+    let max_filters = if has_scope { MAX_FILTERS + 1 } else { MAX_FILTERS }
+    let filters = Vec.new<Field>()
+    for f in q.filters {
+        if filters.len() >= max_filters { break }
+        if !valid_field(f) { return empty }
+        filters.push(f.clone())
+    }
+    let limit = if q.limit > MAX_LIMIT { MAX_LIMIT } else { q.limit }
+    let terms = query_terms(q.text, idx.indexed_stopwords)
     let n = idx.docs.len()
     let scores = Vec.new<f64>()
     let term_hits = Vec.new<u64>()
     let seen_stamp = Vec.new<u64>()
+    let matched_per_doc = Vec.new<Vec<str>>()
     let i: u64 = 0
     loop {
         if i >= n { break }
         scores.push(0.0)
         term_hits.push(0)
         seen_stamp.push(0)
+        matched_per_doc.push(Vec.new<str>())
         i = i + 1
     }
-    let matched_doc = Vec.new<u64>()
-    let matched_term = Vec.new<str>()
     let avg_len = idx.avg_doc_len()
+    let k1 = idx.k1_value()
+    let b = idx.b_value()
     let term_index: u64 = 0
     for term in terms {
         term_index = term_index + 1
@@ -497,14 +879,15 @@ pub fn Index.search(idx: Index, q: Query) -> SearchResult {
             let idf = bm25_idf(n, list.len())
             for posting in list {
                 let part = expansion.weight * idf
-                    * bm25_tf(idx.k1, idx.b, posting.tf, idx.doc_len[posting.doc], avg_len)
+                    * bm25_tf(k1, b, posting.tf, idx.doc_len[posting.doc], avg_len)
                 scores[posting.doc] = scores[posting.doc] + part
                 if seen_stamp[posting.doc] != term_index {
                     seen_stamp[posting.doc] = term_index
                     term_hits[posting.doc] = term_hits[posting.doc] + 1
                 }
-                matched_doc.push(posting.doc)
-                matched_term.push(expansion.term.clone())
+                if !matched_per_doc[posting.doc].contains(expansion.term) {
+                    matched_per_doc[posting.doc].push(expansion.term.clone())
+                }
             }
         }
     }
@@ -521,7 +904,7 @@ pub fn Index.search(idx: Index, q: Query) -> SearchResult {
         } else {
             term_hits[d] > 0
         }
-        if include && passes_filters(idx.docs[d], q.filters) { order.push(d) }
+        if include && passes_filters(idx.docs[d], filters) { order.push(d) }
         d = d + 1
     }
     order.sort_by({ x, y =>
@@ -535,48 +918,50 @@ pub fn Index.search(idx: Index, q: Query) -> SearchResult {
     let hits = Vec.new<Hit>()
     let pos = q.offset
     loop {
-        if pos >= order.len() || hits.len() >= q.limit { break }
+        if pos >= order.len() || hits.len() >= limit { break }
         let at = order[pos]
-        let matched = Vec.new<str>()
-        let m: u64 = 0
-        loop {
-            if m >= matched_doc.len() { break }
-            if matched_doc[m] == at && !matched.contains(matched_term[m]) {
-                matched.push(matched_term[m].clone())
-            }
-            m = m + 1
-        }
         hits.push(Hit {
             id: idx.docs[at].id.clone(),
             title: idx.docs[at].title.clone(),
             score: scores[at],
-            matched: matched,
+            matched: matched_per_doc[at].clone(),
         })
         pos = pos + 1
     }
     SearchResult { hits: hits, total: order.len(), facets: facets }
 }
 
+// Facets count documents, not value occurrences: a value repeated in
+// one document counts once for that document, facet fields are
+// deduplicated case-insensitively, and values group case-insensitively
+// (matching filter comparison), displaying the first-seen casing.
+// Counting is map-based, not quadratic in the matched set.
 fn build_facets(docs: Vec<Document>, order: Vec<u64>, facet_fields: Vec<str>) -> Vec<Facet> {
     let facets = Vec.new<Facet>()
+    let positions = Map.new<str, u64>()
+    let seen_fields = Vec.new<str>()
     for name in facet_fields {
+        if seen_fields.len() >= MAX_FACET_FIELDS { break }
+        if name.trim().is_empty() || name.len() > MAX_FIELD_NAME_BYTES || has_control(name, false) {
+            continue
+        }
+        let lowered_name = lower_ascii(name)
+        if seen_fields.contains(lowered_name) { continue }
+        seen_fields.push(lowered_name.clone())
         for at in order {
+            let counted = Vec.new<str>()
             for value in docs[at].field_values(name) {
-                let found = false
-                let i: u64 = 0
-                loop {
-                    if i >= facets.len() { break }
-                    if lower_ascii(facets[i].field) == lower_ascii(name)
-                        && facets[i].value == value {
-                        let bumped = facets[i].clone()
-                        bumped.count = bumped.count + 1
-                        facets[i] = bumped
-                        found = true
-                        break
-                    }
-                    i = i + 1
-                }
-                if !found {
+                let lowered_value = lower_ascii(value)
+                if counted.contains(lowered_value) { continue }
+                counted.push(lowered_value.clone())
+                let key = "${lowered_name}\n${lowered_value}"
+                let existing = positions.lookup(key)
+                if existing is .Some(pos) {
+                    let bumped = facets[pos].clone()
+                    bumped.count = bumped.count + 1
+                    facets[pos] = bumped
+                } else {
+                    positions.insert(key.clone(), facets.len())
                     facets.push(Facet { field: name.clone(), value: value.clone(), count: 1 })
                 }
             }
@@ -605,19 +990,21 @@ pub fn Index.search_text(idx: Index, text: str, limit: u64) -> Vec<Hit> {
 // Rank by scanning and re-tokenizing every document on each call, with
 // the same BM25 formula and weights as the index. This is the honest
 // baseline the benchmark compares against: identical scoring, no
-// precomputed postings, exact terms only.
+// precomputed postings, exact terms only. Query terms, limit, and the
+// scanned corpus are capped at the same MAX_* bounds as the index.
 pub fn naive_search(docs: Vec<Document>, text: str, limit: u64) -> Vec<Hit> {
     let terms = query_terms(text, true)
-    let n = docs.len()
-    // First pass: tokenize every document, keep only the query-term
-    // frequencies and the weighted length. No postings are retained
-    // between calls, which is exactly the cost the index removes.
+    let cap_limit = if limit > MAX_LIMIT { MAX_LIMIT } else { limit }
+    let n = if docs.len() > MAX_DOCS { MAX_DOCS } else { docs.len() }
     let per_doc = Vec.new<Vec<u64>>()
     let lengths = Vec.new<u64>()
     let df = Vec.new<u64>()
     for _term in terms { df.push(0) }
     let total_len: u64 = 0
-    for d in docs {
+    let di: u64 = 0
+    loop {
+        if di >= n { break }
+        let d = docs[di]
         let counts = Vec.new<u64>()
         for _term in terms { counts.push(0) }
         let length: u64 = 0
@@ -635,6 +1022,7 @@ pub fn naive_search(docs: Vec<Document>, text: str, limit: u64) -> Vec<Hit> {
         per_doc.push(counts)
         lengths.push(length)
         total_len = total_len + length
+        di = di + 1
     }
     let avg_len = if n == 0 { 0.0 } else { total_len.to_f64() / n.to_f64() }
     let hits = Vec.new<Hit>()
@@ -666,7 +1054,7 @@ pub fn naive_search(docs: Vec<Document>, text: str, limit: u64) -> Vec<Hit> {
         if x.id > y.id { return .Greater }
         .Equal
     })
-    if hits.len() > limit { hits.slice(0, limit) } else { hits }
+    if hits.len() > cap_limit { hits.slice(0, cap_limit) } else { hits }
 }
 
 fn naive_count(mut counts: Vec<u64>, terms: Vec<str>, tokens: Vec<str>, weight: u64) -> u64 {
@@ -685,6 +1073,14 @@ fn naive_count(mut counts: Vec<u64>, terms: Vec<str>, tokens: Vec<str>, weight: 
 }
 
 // ---------- JSON persistence ----------
+//
+// Format v2 adds a BLAKE3 checksum (hex) over the canonical JSON of
+// the payload without the checksum field. It detects corruption and
+// casual tampering; it is not a signature — anyone who can rewrite
+// the file can recompute it, so untrusted files still need an
+// external signature. The file contains every document in full:
+// treat it as sensitive data. Legacy v1 files (no checksum) still
+// load, with the same parameter/document validation.
 
 @derive(std.Json)
 struct Persisted {
@@ -695,32 +1091,45 @@ struct Persisted {
     documents: Vec<Document>
 }
 
+@derive(std.Json)
+struct PersistedV2 {
+    version: u64
+    k1: f64
+    b: f64
+    stopwords: bool
+    documents: Vec<Document>
+    checksum: str
+}
+
+fn payload_checksum(payload: Persisted) -> str {
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(std.json.encode(payload))))
+}
+
 pub fn Index.to_json(idx: Index) -> str {
-    std.json.encode(Persisted {
+    let payload = Persisted {
         version: FORMAT_VERSION,
-        k1: idx.k1,
-        b: idx.b,
-        stopwords: idx.stopwords,
+        k1: idx.k1_value(),
+        b: idx.b_value(),
+        stopwords: idx.indexed_stopwords,
         documents: idx.docs.clone(),
+    }
+    std.json.encode(PersistedV2 {
+        version: payload.version,
+        k1: payload.k1,
+        b: payload.b,
+        stopwords: payload.stopwords,
+        documents: payload.documents.clone(),
+        checksum: payload_checksum(payload),
     })
 }
 
-pub fn Index.from_json(text: str) -> Result<Index, str> {
-    let parsed = try std.json.decode<Persisted>(text)
-    if parsed is .Err(_) { return .Err("index json is malformed") }
-    let data = match parsed {
-        .Ok(v) => v,
-        .Err(_) => Persisted { version: 0, k1: 1.2, b: 0.75, stopwords: true, documents: Vec.new<Document>() },
-    }
-    if data.version != FORMAT_VERSION {
-        return .Err("unsupported index format version: ${data.version}")
-    }
-    if data.k1 <= 0.0 || data.b < 0.0 || data.b > 1.0 {
+fn index_from_payload(data: Persisted) -> Result<Index, str> {
+    if !valid_k1(data.k1) || !valid_b(data.b) {
         return .Err("ranking parameters are out of range")
     }
+    if data.documents.len() > MAX_DOCS { return .Err("too many documents") }
     let idx = Index.with_params(data.k1, data.b, data.stopwords)
     for d in data.documents {
-        if d.id.trim().is_empty() { return .Err("document id is empty") }
         if idx.contains(d.id) { return .Err("duplicate document id: ${d.id}") }
         let added = idx.add(d)
         if added is .Err(msg) { return .Err(msg.clone()) }
@@ -728,10 +1137,49 @@ pub fn Index.from_json(text: str) -> Result<Index, str> {
     .Ok(idx)
 }
 
-pub fn Index.save(idx: Index, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text(path, idx.to_json())?
+pub fn Index.from_json(text: str) -> Result<Index, str> {
+    if text.len() > MAX_INDEX_JSON_BYTES { return .Err("index json is too large") }
+    let parsed_v2 = try std.json.decode<PersistedV2>(text)
+    if parsed_v2 is .Ok(data) {
+        if data.version != FORMAT_VERSION {
+            return .Err("unsupported index format version: ${data.version}")
+        }
+        let payload = Persisted {
+            version: data.version,
+            k1: data.k1,
+            b: data.b,
+            stopwords: data.stopwords,
+            documents: data.documents.clone(),
+        }
+        if data.checksum != payload_checksum(payload) {
+            return .Err("index checksum mismatch")
+        }
+        return index_from_payload(payload)
+    }
+    // Legacy v1: no checksum field. A v2-shaped file that failed the
+    // v2 decode (e.g. missing checksum) must not slip through here.
+    let parsed = try std.json.decode<Persisted>(text)
+    if parsed is .Err(_) { return .Err("index json is malformed") }
+    let data = match parsed {
+        .Ok(v) => v,
+        .Err(_) => Persisted { version: 0, k1: 1.2, b: 0.75, stopwords: true, documents: Vec.new<Document>() },
+    }
+    if data.version != 1 {
+        return .Err("unsupported index format version: ${data.version}")
+    }
+    index_from_payload(data)
 }
 
+// Atomic save: write_atomic replaces the destination only with the
+// complete new contents, so a crash cannot leave a truncated index
+// where a good one was.
+pub fn Index.save(idx: Index, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(idx.to_json()))?
+}
+
+// Bounded load: files over MAX_INDEX_JSON_BYTES are rejected by the
+// bounded reader instead of being read whole into memory.
 pub fn Index.load(path: str) -> Result<Index, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    Index.from_json(std.sys.Fs.read_text(path)?)
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_INDEX_JSON_BYTES)?
+    Index.from_json(bytes.to_str()?)
 }

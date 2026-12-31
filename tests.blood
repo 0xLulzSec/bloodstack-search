@@ -22,7 +22,7 @@ fn ids(result: SearchResult) -> str {
 test "tokenizer lowercases and splits" {
     assert std.text.join(tokenize("Hello, BM25! full-text 42"), ",") == "hello,bm25,full,text,42"
     assert tokenize("  ---  ").is_empty()
-    assert std.text.join(tokenize("café DÉJÀ"), ",") == "café,dÉjÀ"
+    assert std.text.join(tokenize("café DÉJÀ"), ",") == "cafe,deja"
 }
 
 test "stopwords" {
@@ -243,3 +243,234 @@ test "field values are searchable and repeatable" {
     assert result.facets.len() == 3
 }
 
+
+fn repeat_str(chunk: str, times: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= times { break }
+        out.push(chunk)
+        i = i + 1
+    }
+    out
+}
+
+test "negative: query quotas clamp and checked rejects" {
+    let idx = sample()
+    assert query("x").fuzzy(1000000).fuzzy == MAX_FUZZY
+    assert query("x").limit(18446744073709551615).limit == MAX_LIMIT
+    let direct = query("serch")
+    direct.fuzzy = 1000000
+    direct.limit = 18446744073709551615
+    assert ids(idx.search(direct)) == "a"
+    assert idx.search_checked(direct) is .Err(_)
+    // 10,000 distinct terms: checked rejects, plain search caps terms.
+    let big = ""
+    let i: u64 = 0
+    loop {
+        if i >= 10000 { break }
+        big.push("term${i} ")
+        i = i + 1
+    }
+    assert idx.search_checked(query(big)) is .Err(_)
+    assert idx.search(query(big)).total == 0
+    assert idx.search_checked(query(repeat_str("word ", 2000))) is .Err(_)
+    // Builder caps filters/facets; direct over-cap is checked-rejected.
+    let many = query("")
+    let j: u64 = 0
+    loop {
+        if j >= 1000 { break }
+        many = many.filter("kind", "guide").facet("kind")
+        j = j + 1
+    }
+    assert many.filters.len() == MAX_FILTERS
+    assert many.facet_fields.len() == MAX_FACET_FIELDS
+    let over = query("")
+    let k: u64 = 0
+    loop {
+        if k >= 1000 { break }
+        over.filters.push(field("kind", "guide"))
+        over.facet_fields.push("kind")
+        k = k + 1
+    }
+    assert idx.search_checked(over) is .Err(_)
+    assert idx.search(over).total == 2
+    assert idx.suggest("d", 18446744073709551615).len() <= MAX_SUGGEST_LIMIT
+    assert naive_search([doc("a", "apple", "apple")], "apple", 18446744073709551615).len() == 1
+}
+
+test "negative: invalid filter fails closed" {
+    let idx = sample()
+    assert idx.search(query("").filter("", "guide")).total == 0
+    assert idx.search(query("search").filter("kind", "")).total == 0
+    assert idx.search_checked(query("").filter("", "guide")) is .Err(_)
+}
+
+test "negative: scoped search cannot cross tenants" {
+    let idx = Index.new()
+    let _ = idx.add(doc("a1", "Alpha report", "shared alpha secretone")
+        .with_field("tenant", "a").with_field("kind", "Notes"))
+    let _ = idx.add(doc("b1", "Beta report", "shared beta secrettwo")
+        .with_field("tenant", "b").with_field("kind", "Hidden"))
+    let scope = field("tenant", "a")
+    assert ids(idx.search_scoped(scope, query(""))) == "a1"
+    assert ids(idx.search_scoped(scope, query("the"))) == "a1"
+    assert idx.search_scoped(scope, query("secrettwo")).total == 0
+    assert idx.search_scoped(scope, query("").filter("tenant", "b")).total == 0
+    let faceted = idx.search_scoped(scope, query("").facet("kind"))
+    assert faceted.facets.len() == 1
+    assert faceted.facets[0].value == "Notes"
+    assert idx.suggest_scoped(scope, "secret", 10).contains("secretone")
+    assert !idx.suggest_scoped(scope, "secret", 10).contains("secrettwo")
+    assert idx.search_scoped(field("", "a"), query("")).total == 0
+    assert idx.suggest_scoped(field("", "a"), "secret", 10).is_empty()
+    assert idx.search_scoped_checked(field("", "a"), query("")) is .Err(_)
+}
+
+test "negative: ranking params cannot be poisoned" {
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    assert Index.try_with_params(nan, 0.75, true) is .Err(_)
+    assert Index.try_with_params(inf, 0.75, true) is .Err(_)
+    assert Index.try_with_params(-1.0, 0.75, true) is .Err(_)
+    assert Index.try_with_params(100.0, 0.75, true) is .Err(_)
+    assert Index.try_with_params(1.2, nan, true) is .Err(_)
+    assert Index.try_with_params(1.2, 2.0, true) is .Err(_)
+    let clamped = Index.with_params(inf, nan, true)
+    assert clamped.k1_value() == 1.2
+    assert clamped.b_value() == 0.75
+    // Mutating the public fields after indexing changes nothing.
+    let idx = sample()
+    let before = idx.search(query("documents"))
+    idx.k1 = nan
+    idx.b = 2.0
+    idx.stopwords = false
+    let after = idx.search(query("documents"))
+    assert after.hits[0].score == before.hits[0].score
+    assert after.hits[0].score == after.hits[0].score
+    assert idx.document_frequency("the") == 0
+    assert Index.from_json("{\"version\":1,\"k1\":100.0,\"b\":0.75,\"stopwords\":true,\"documents\":[]}") is .Err(_)
+    assert Index.from_json("{\"version\":1,\"k1\":1e999,\"b\":0.75,\"stopwords\":true,\"documents\":[]}") is .Err(_)
+}
+
+test "negative: add_all is atomic" {
+    let idx = sample()
+    let batch: Vec<Document> = [doc("new", "New doc", "brandnew"), doc("  ", "x", "y")]
+    assert idx.add_all(batch) is .Err(_)
+    assert idx.doc_count() == 4
+    assert idx.search(query("brandnew")).total == 0
+    let batch2: Vec<Document> = [doc("new", "New doc", "brandnew"), doc(" padded", "x", "y")]
+    assert idx.add_all(batch2) is .Err(_)
+    assert idx.doc_count() == 4
+    // Duplicate ids in one batch: last wins, counted as added.
+    let dup: Vec<Document> = [doc("x", "First", "firstonly"), doc("x", "Second", "secondonly")]
+    let added = idx.add_all(dup)
+    assert added is .Ok(n) && n == 2
+    assert idx.doc_count() == 5
+    assert idx.search(query("firstonly")).total == 0
+    assert idx.search(query("secondonly")).total == 1
+}
+
+test "negative: facet dedup and case grouping" {
+    let idx = Index.new()
+    let _ = idx.add(doc("a", "One", "body").with_field("kind", "Notes")
+        .with_field("kind", "notes").with_field("kind", "NOTES"))
+    let _ = idx.add(doc("b", "Two", "body").with_field("kind", "notes"))
+    let single = idx.search(query("").facet("kind"))
+    let doubled = idx.search(query("").facet("kind").facet("KIND"))
+    assert single.facets.len() == 1
+    assert single.facets[0].count == 2
+    assert doubled.facets.len() == 1
+    assert doubled.facets[0].count == 2
+    assert ids(idx.search(query("").filter("kind", "NOTES"))) == "a,b"
+}
+
+test "negative: id and field validation" {
+    let idx = sample()
+    assert idx.add(doc(" a", "x", "y")) is .Err(_)
+    assert idx.add(doc("a ", "x", "y")) is .Err(_)
+    assert idx.add(doc("a\tb", "x", "y")) is .Err(_)
+    assert idx.add(doc(repeat_str("x", 300), "x", "y")) is .Err(_)
+    assert idx.add(doc("ok1", "x", "y").with_field("", "v")) is .Err(_)
+    assert idx.add(doc("ok2", "x", "y").with_field("kind", "")) is .Err(_)
+    assert idx.add(doc("ok3", "x", "y").with_field("kind", repeat_str("v", 20000))) is .Err(_)
+    assert idx.add(doc("ok4", repeat_str("t", 70000), "y")) is .Err(_)
+    assert idx.add(doc("ok5", "x", repeat_str("word ", 300000))) is .Err(_)
+    let many = doc("ok6", "x", "y")
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        many = many.with_field("f${i}", "v")
+        i = i + 1
+    }
+    assert idx.add(many) is .Err(_)
+    assert idx.doc_count() == 4
+    // A rejected replacement keeps the previous version.
+    assert idx.add(doc("a", "Broken", "brokenonly").with_field("", "v")) is .Err(_)
+    assert idx.search(query("brokenonly")).total == 0
+    assert ids(idx.search(query("search"))) == "a"
+}
+
+test "negative: persistence checksum and legacy" {
+    let idx = sample()
+    let text = idx.to_json()
+    assert text.contains("\"version\":2")
+    assert text.contains("\"checksum\"")
+    let tampered = text.replace("Search engines", "Hacked engines")
+    assert Index.from_json(tampered) is .Err(_)
+    assert Index.from_json("{\"version\":2,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[]}") is .Err(_)
+    assert Index.from_json(text[0..20].clone()) is .Err(_)
+    // Legacy v1 without checksum still loads, fully validated.
+    let legacy = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\"x\",\"title\":\"Legacy\",\"body\":\"oldformat\",\"fields\":[]}]}"
+    let loaded = Index.from_json(legacy)
+    assert loaded is .Ok(_)
+    let restored = match loaded { .Ok(v) => v, .Err(_) => Index.new() }
+    assert ids(restored.search(query("oldformat"))) == "x"
+    let legacy_bad = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\" x\",\"title\":\"t\",\"body\":\"b\",\"fields\":[]}]}"
+    assert Index.from_json(legacy_bad) is .Err(_)
+}
+
+test "negative: save overwrites atomically" {
+    provide { std.sys.MemFs } {
+        let idx = sample()
+        idx.save("index.json")?
+        let _ = idx.add(doc("e", "Extra", "extraonly"))
+        idx.save("index.json")?
+        let loaded = Index.load("index.json")?
+        assert loaded is .Ok(_)
+        let restored = match loaded { .Ok(v) => v, .Err(_) => Index.new() }
+        assert restored.doc_count() == 5
+        assert ids(restored.search(query("extraonly"))) == "e"
+    }
+}
+
+test "tokenizer folds composed decomposed and zero width" {
+    let idx = Index.new()
+    let _ = idx.add(doc("a", "Café search", "plain body"))
+    assert ids(idx.search(query("cafe"))) == "a"
+    assert ids(idx.search(query("café"))) == "a"
+    assert std.text.join(tokenize("sea​rch café"), ",") == "search,cafe"
+    // Over-long tokens truncate identically in docs and queries.
+    let long_token = repeat_str("z", 500)
+    let _ = idx.add(doc("b", "Long", long_token))
+    assert ids(idx.search(query(long_token))) == "b"
+    assert tokenize(long_token)[0].len() == MAX_TOKEN_BYTES
+}
+
+test "negative: expansion stays capped over large vocabulary" {
+    let idx = Index.new()
+    let body = ""
+    let i: u64 = 0
+    loop {
+        if i >= 500 { break }
+        body.push("rank${i} ")
+        i = i + 1
+    }
+    let _ = idx.add(doc("a", "Vocab", body))
+    let prefixed = idx.search(query("rank").prefix(true))
+    assert prefixed.hits[0].matched.len() <= MAX_EXPANSIONS
+    let fuzzed = idx.search(query("rank0").fuzzy(2))
+    assert fuzzed.hits[0].matched.len() <= MAX_EXPANSIONS + 1
+    assert edit_distance_capped("kitten", "sitting", 2) == 3
+    assert edit_distance_capped("search", "serch", 2) == 1
+}
