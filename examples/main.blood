@@ -158,11 +158,74 @@ fn bench() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("top hits agree=${agree}\n")?
 }
 
+// Vocabulary-scale benchmark: ~80k distinct terms across 200
+// documents sharing one common term, plus a rare prefix
+// neighborhood. Prefix/fuzzy/suggest must follow the trie
+// neighborhood, not the vocabulary, and remove/re-add of one
+// 400-term document must follow that document, not the corpus —
+// the two costs the pre-trie design paid in full on every call.
+fn bench_vocab() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let build_timer = std.time.Timer.start()
+    let idx = Index.new()
+    let victim_body = ""
+    let d: u64 = 0
+    loop {
+        if d >= 200 { break }
+        let body = ""
+        let j: u64 = 0
+        loop {
+            if j >= 400 { break }
+            body.push("w${d}x${j} ")
+            j = j + 1
+        }
+        if d == 0 { victim_body = body.clone() }
+        let _ = idx.add(doc("doc${d}", "commonterm", body))
+        d = d + 1
+    }
+    let _ = idx.add(doc("rare", "zzrare zzrarex zzrarey", "commonterm"))
+    let build_ms = build_timer.elapsed_ms()
+
+    let rounds: u64 = 200
+    let query_timer = std.time.Timer.start()
+    let found: u64 = 0
+    let r: u64 = 0
+    loop {
+        if r >= rounds { break }
+        found = found + idx.suggest("zzrare", 10).len()
+        found = found + idx.search(query("zzrare").prefix(true)).total
+        found = found + idx.search(query("zzrara").fuzzy(1)).total
+        found = found + idx.suggest("zz", 2).len()
+        r = r + 1
+    }
+    let query_ms = query_timer.elapsed_ms()
+
+    let remove_timer = std.time.Timer.start()
+    let c: u64 = 0
+    loop {
+        if c >= rounds { break }
+        let _ = idx.remove("doc0")
+        let _ = idx.add(doc("doc0", "commonterm", victim_body))
+        c = c + 1
+    }
+    let remove_ms = remove_timer.elapsed_ms()
+
+    std.sys.Stdio.write_out("vocab documents=${idx.doc_count()} terms=${idx.term_count()} rounds=${rounds}\n")?
+    std.sys.Stdio.write_out("vocab build ms=${build_ms}\n")?
+    std.sys.Stdio.write_out("suggest+prefix+fuzzy ms=${query_ms} found=${found}\n")?
+    std.sys.Stdio.write_out("remove+re-add ms=${remove_ms}\n")?
+}
+
 pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let bench_mode = false
-    for arg in args { if arg == "bench" { bench_mode = true } }
-    if bench_mode {
+    let vocab_mode = false
+    for arg in args {
+        if arg == "bench" { bench_mode = true }
+        if arg == "bench-vocab" { vocab_mode = true }
+    }
+    if vocab_mode {
+        bench_vocab()?
+    } else if bench_mode {
         bench()?
     } else {
         example()?

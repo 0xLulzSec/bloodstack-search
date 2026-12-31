@@ -48,3 +48,13 @@ baseline when passed `bench`:
 ```bash
 blood run --release -- bench
 ```
+
+And `bench-vocab` runs the vocabulary-scale benchmark (~80k distinct
+terms): rare-neighborhood suggest/prefix/fuzzy rounds and
+remove/re-add cycles of one 400-term document, the two costs that
+must follow the trie neighborhood / the document rather than the
+vocabulary / corpus:
+
+```bash
+blood run --release -- bench-vocab
+```

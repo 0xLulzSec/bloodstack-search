@@ -283,8 +283,12 @@ test "negative: query quotas clamp and checked rejects" {
         many = many.filter("kind", "guide").facet("kind")
         j = j + 1
     }
-    assert many.filters.len() == MAX_FILTERS
+    // Filter overflow is recorded with one invalid marker past the
+    // cap (never silently dropped); facets still clamp.
+    assert many.filters.len() == MAX_FILTERS + 1
     assert many.facet_fields.len() == MAX_FACET_FIELDS
+    assert idx.search(many).total == 0
+    assert idx.search_checked(many) is .Err(_)
     let over = query("")
     let k: u64 = 0
     loop {
@@ -294,7 +298,10 @@ test "negative: query quotas clamp and checked rejects" {
         k = k + 1
     }
     assert idx.search_checked(over) is .Err(_)
-    assert idx.search(over).total == 2
+    // Over-cap filters fail closed in plain search too: clamping to
+    // the first MAX_FILTERS would drop restrictive filters and
+    // broaden the query.
+    assert idx.search(over).total == 0
     assert idx.suggest("d", 18446744073709551615).len() <= MAX_SUGGEST_LIMIT
     assert naive_search([doc("a", "apple", "apple")], "apple", 18446744073709551615).len() == 1
 }
@@ -420,14 +427,18 @@ test "negative: persistence checksum and legacy" {
     assert Index.from_json(tampered) is .Err(_)
     assert Index.from_json("{\"version\":2,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[]}") is .Err(_)
     assert Index.from_json(text[0..20].clone()) is .Err(_)
-    // Legacy v1 without checksum still loads, fully validated.
+    // Legacy v1 without checksum is refused by the default load
+    // (downgrade protection) and loads only through the explicit
+    // legacy opt-in, fully validated.
     let legacy = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\"x\",\"title\":\"Legacy\",\"body\":\"oldformat\",\"fields\":[]}]}"
-    let loaded = Index.from_json(legacy)
+    assert Index.from_json(legacy) is .Err(_)
+    let loaded = Index.from_json_legacy(legacy)
     assert loaded is .Ok(_)
     let restored = match loaded { .Ok(v) => v, .Err(_) => Index.new() }
     assert ids(restored.search(query("oldformat"))) == "x"
     let legacy_bad = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\" x\",\"title\":\"t\",\"body\":\"b\",\"fields\":[]}]}"
     assert Index.from_json(legacy_bad) is .Err(_)
+    assert Index.from_json_legacy(legacy_bad) is .Err(_)
 }
 
 test "negative: save overwrites atomically" {
@@ -473,4 +484,1343 @@ test "negative: expansion stays capped over large vocabulary" {
     assert fuzzed.hits[0].matched.len() <= MAX_EXPANSIONS + 1
     assert edit_distance_capped("kitten", "sitting", 2) == 3
     assert edit_distance_capped("search", "serch", 2) == 1
+}
+
+fn joined(terms: Vec<str>) -> str { std.text.join(terms, ",") }
+
+test "trie prefix suggest fuzzy ordering" {
+    let idx = Index.new()
+    let _ = idx.add(doc("d1", "rank ranking ranks", "ranked ranker"))
+    let _ = idx.add(doc("d2", "ranking", "ranking"))
+    let _ = idx.add(doc("d3", "ranking", "other"))
+    let _ = idx.add(doc("d4", "rank", "other"))
+    // Suggest: df desc, then alphabetical; the exact prefix term is
+    // included, unlike prefix expansion below.
+    assert joined(idx.suggest("rank", 10)) == "ranking,rank,ranked,ranker,ranks"
+    assert joined(idx.suggest("rank", 2)) == "ranking,rank"
+    assert joined(idx.suggest("ranki", 10)) == "ranking"
+    assert idx.suggest("rankx", 10).is_empty()
+    assert joined(idx.suggest("r", 3)) == "ranking,rank,ranked"
+    // Prefix expansion: exact term first, then lexicographic matches.
+    let prefixed = idx.search(query("rank").prefix(true))
+    assert prefixed.total == 4
+    let d1 = idx.search(query("rank").prefix(true).filter("kind", "none"))
+    assert d1.total == 0
+    let only = Index.new()
+    let _ = only.add(doc("d1", "rank ranking ranks", "ranked ranker"))
+    let hit = only.search(query("rank").prefix(true))
+    assert joined(hit.hits[0].matched) == "rank,ranked,ranker,ranking,ranks"
+    // Fuzzy expansion: (distance, term) order, exact term excluded
+    // from the fuzzy set but present at full weight.
+    let fz = Index.new()
+    let _ = fz.add(doc("a", "alpha", "search perch serchx searchx searxh"))
+    let one = fz.search(query("serch").fuzzy(1))
+    assert joined(one.hits[0].matched) == "perch,search,serchx"
+    let two = fz.search(query("serch").fuzzy(2))
+    assert joined(two.hits[0].matched) == "perch,search,serchx,searchx,searxh"
+    let exact = Index.new()
+    let _ = exact.add(doc("a", "alpha", "search searches searc xearch"))
+    let exact_hit = exact.search(query("search").fuzzy(1))
+    assert joined(exact_hit.hits[0].matched) == "search,searc,xearch"
+    // Prefix cap keeps the lexicographically first 32; removing the
+    // document holding the first term lets the 33rd enter.
+    let cap_idx = Index.new()
+    let _ = cap_idx.add(doc("early", "pref00", ""))
+    let body = ""
+    let i: u64 = 1
+    loop {
+        if i >= 40 { break }
+        if i < 10 { body.push("pref0${i} ") } else { body.push("pref${i} ") }
+        i = i + 1
+    }
+    let _ = cap_idx.add(doc("main", "title", body))
+    // Expansions are pref00..pref31; main matches all but pref00.
+    let capped = cap_idx.search(query("pref").prefix(true))
+    assert capped.hits[0].id == "main"
+    assert capped.hits[0].matched.len() == MAX_EXPANSIONS - 1
+    assert capped.hits[0].matched[0] == "pref01"
+    assert capped.hits[0].matched[MAX_EXPANSIONS - 2] == "pref31"
+    // Removing pref00's document lets pref32 into the cap.
+    assert cap_idx.remove("early")
+    let after = cap_idx.search(query("pref").prefix(true))
+    assert after.hits[0].matched.len() == MAX_EXPANSIONS
+    assert after.hits[0].matched[0] == "pref01"
+    assert after.hits[0].matched[MAX_EXPANSIONS - 1] == "pref32"
+    assert !after.hits[0].matched.contains("pref00")
+}
+
+test "negative: remove swap fixups and churn" {
+    let idx = Index.new()
+    let i: u64 = 0
+    loop {
+        if i >= 10 { break }
+        let _ = idx.add(doc("d${i}", "common", "uniq${i}"))
+        i = i + 1
+    }
+    assert idx.document_frequency("common") == 10
+    // Removing d0 swap-moves d9's posting; removing d9 next proves
+    // its recorded position was fixed up. Then remove out of order.
+    assert idx.remove("d0")
+    assert idx.search(query("common")).total == 9
+    assert idx.search(query("uniq0")).total == 0
+    assert idx.search(query("uniq9")).total == 1
+    assert idx.remove("d9")
+    assert idx.search(query("common")).total == 8
+    assert idx.search(query("uniq9")).total == 0
+    for id in ["d5", "d1", "d8", "d3"] {
+        assert idx.remove(id)
+    }
+    assert idx.doc_count() == 4
+    assert idx.document_frequency("common") == 4
+    assert ids(idx.search(query("common"))) == "d2,d4,d6,d7"
+    assert !idx.remove("d5")
+    assert idx.get("d5") is .None
+    assert !idx.contains("d5")
+    // Churn: add/remove the same document many times; counts, df, and
+    // vocabulary return to exactly the same state (trie pruning and
+    // slot/node reuse keep churn from accumulating).
+    let terms_before = idx.term_count()
+    let c: u64 = 0
+    loop {
+        if c >= 200 { break }
+        let _ = idx.add(doc("temp", "common churnterm", "churnonly"))
+        assert idx.document_frequency("common") == 5
+        assert idx.suggest("churn", 10).contains("churnterm")
+        assert idx.remove("temp")
+        c = c + 1
+    }
+    assert idx.doc_count() == 4
+    assert idx.term_count() == terms_before
+    assert idx.document_frequency("common") == 4
+    assert idx.document_frequency("churnterm") == 0
+    assert idx.suggest("churn", 10).is_empty()
+    assert idx.search(query("churnterm").prefix(true)).total == 0
+    assert idx.search(query("churntern").fuzzy(1)).total == 0
+    // Remove everything, then reuse the emptied index.
+    for id in ["d2", "d4", "d6", "d7"] { assert idx.remove(id) }
+    assert idx.doc_count() == 0
+    assert idx.term_count() == 0
+    assert idx.avg_doc_len() == 0.0
+    assert idx.search(query("")).total == 0
+    assert idx.suggest("common", 10).is_empty()
+    let _ = idx.add(doc("new", "common", "fresh"))
+    assert ids(idx.search(query("common"))) == "new"
+    // Slot reuse does not resurrect the previous occupant.
+    let reuse = Index.new()
+    let _ = reuse.add(doc("a", "alpha", "one"))
+    let _ = reuse.add(doc("b", "beta", "two"))
+    assert reuse.remove("a")
+    let _ = reuse.add(doc("c", "gamma", "three"))
+    assert ids(reuse.search(query(""))) == "b,c"
+    assert reuse.get("a") is .None
+    assert reuse.search(query("alpha")).total == 0
+}
+
+test "negative: incremental index equals fresh index" {
+    let idx = Index.new()
+    let _ = idx.add(doc("a", "Search ranking", "inverted index ranking search")
+        .with_field("kind", "guide").with_field("tenant", "x"))
+    let _ = idx.add(doc("b", "Cooking rice", "rice cooking ranking")
+        .with_field("kind", "notes").with_field("tenant", "x"))
+    let _ = idx.add(doc("c", "Index design", "posting lists and trie walks")
+        .with_field("kind", "guide").with_field("tenant", "y"))
+    let _ = idx.add(doc("d", "Ranking signals", "search ranking signals index")
+        .with_field("kind", "notes").with_field("tenant", "y"))
+    let _ = idx.add(doc("e", "Deleted doc", "goneunique ranking")
+        .with_field("kind", "guide").with_field("tenant", "x"))
+    assert idx.remove("e")
+    assert idx.remove("b")
+    // Replace c, re-add b with different content.
+    let _ = idx.add(doc("c", "Trie design", "trie prefix fuzzy suggest")
+        .with_field("kind", "guide").with_field("tenant", "y"))
+    let _ = idx.add(doc("b", "Rice again", "rice steam ranking")
+        .with_field("kind", "notes").with_field("tenant", "x"))
+    let fresh = Index.new()
+    let _ = fresh.add(doc("a", "Search ranking", "inverted index ranking search")
+        .with_field("kind", "guide").with_field("tenant", "x"))
+    let _ = fresh.add(doc("d", "Ranking signals", "search ranking signals index")
+        .with_field("kind", "notes").with_field("tenant", "y"))
+    let _ = fresh.add(doc("c", "Trie design", "trie prefix fuzzy suggest")
+        .with_field("kind", "guide").with_field("tenant", "y"))
+    let _ = fresh.add(doc("b", "Rice again", "rice steam ranking")
+        .with_field("kind", "notes").with_field("tenant", "x"))
+    assert idx.doc_count() == fresh.doc_count()
+    assert idx.term_count() == fresh.term_count()
+    assert idx.avg_doc_len() == fresh.avg_doc_len()
+    for term in ["ranking", "search", "trie", "goneunique", "cooking"] {
+        assert idx.document_frequency(term) == fresh.document_frequency(term)
+    }
+    assert idx.search(query("goneunique")).total == 0
+    assert idx.suggest("gone", 10).is_empty()
+    for q in [query("ranking"), query("rank").prefix(true), query("serch").fuzzy(1),
+        query("").facet("kind"), query("ranking").filter("kind", "notes")] {
+        let left = idx.search(q)
+        let right = fresh.search(q)
+        assert left.total == right.total
+        assert ids(left) == ids(right)
+        assert left.facets.len() == right.facets.len()
+        let i: u64 = 0
+        loop {
+            if i >= left.hits.len() { break }
+            assert left.hits[i].score == right.hits[i].score
+            assert joined(left.hits[i].matched) == joined(right.hits[i].matched)
+            i = i + 1
+        }
+    }
+    assert joined(idx.suggest("ra", 10)) == joined(fresh.suggest("ra", 10))
+    assert joined(idx.suggest_scoped(field("tenant", "x"), "ra", 10))
+        == joined(fresh.suggest_scoped(field("tenant", "x"), "ra", 10))
+    // Serialized form contains live documents only and round-trips.
+    assert !idx.to_json().contains("goneunique")
+    let restored = Index.from_json(idx.to_json())
+    assert restored is .Ok(_)
+    let back = match restored { .Ok(v) => v, .Err(_) => Index.new() }
+    assert back.doc_count() == 4
+    assert ids(back.search(query("ranking"))) == ids(idx.search(query("ranking")))
+}
+
+test "negative: scoped suggest ranks within scope after removes" {
+    let idx = Index.new()
+    let i: u64 = 0
+    loop {
+        if i >= 3 { break }
+        let _ = idx.add(doc("a${i}", "shareda", "body").with_field("tenant", "a"))
+        i = i + 1
+    }
+    let _ = idx.add(doc("a9", "sharedb topa topb", "body").with_field("tenant", "a"))
+    let j: u64 = 0
+    loop {
+        if j >= 10 { break }
+        let _ = idx.add(doc("b${j}", "sharedb topa", "body").with_field("tenant", "b"))
+        j = j + 1
+    }
+    let k: u64 = 0
+    loop {
+        if k >= 4 { break }
+        let _ = idx.add(doc("c${k}", "topc", "body").with_field("tenant", "a"))
+        k = k + 1
+    }
+    // Globally sharedb dominates; inside tenant a, shareda does.
+    assert joined(idx.suggest("shared", 1)) == "sharedb"
+    assert joined(idx.suggest_scoped(field("tenant", "a"), "shared", 2)) == "shareda,sharedb"
+    // Lexicographically early low-scoped-df terms fill the cap first;
+    // the later high-scoped-df term must still displace them (the
+    // global max_df bound must not prune it).
+    assert joined(idx.suggest_scoped(field("tenant", "a"), "top", 2)) == "topc,topa"
+    // Removing tenant a's topc documents updates scoped suggestions
+    // and leaves tenant b's vocabulary untouched.
+    for id in ["c0", "c1", "c2", "c3"] { assert idx.remove(id) }
+    assert joined(idx.suggest_scoped(field("tenant", "a"), "top", 2)) == "topa,topb"
+    assert idx.suggest_scoped(field("tenant", "b"), "top", 10).contains("topa")
+    assert !idx.suggest_scoped(field("tenant", "b"), "top", 10).contains("topc")
+    assert idx.suggest("topc", 10).is_empty()
+}
+
+test "negative: trie prune keeps siblings and clear resets" {
+    let idx = Index.new()
+    let _ = idx.add(doc("x1", "apple apply", ""))
+    let _ = idx.add(doc("x2", "application", ""))
+    assert idx.remove("x1")
+    assert joined(idx.suggest("app", 10)) == "application"
+    assert ids(idx.search(query("app").prefix(true))) == "x2"
+    assert idx.search(query("appl").fuzzy(1)).total == 0
+    let _ = idx.add(doc("x3", "applet", ""))
+    assert joined(idx.suggest("app", 10)) == "applet,application"
+    idx.clear()
+    assert idx.doc_count() == 0
+    assert idx.term_count() == 0
+    assert idx.suggest("app", 10).is_empty()
+    assert idx.search(query("app").prefix(true)).total == 0
+    assert idx.search(query("appl").fuzzy(2)).total == 0
+    let added = idx.add(doc("y", "apple", ""))
+    assert added is .Ok(position) && position == 0
+    assert joined(idx.suggest("app", 10)) == "apple"
+    // Empty-index expansion paths.
+    let empty = Index.new()
+    assert empty.suggest("a", 10).is_empty()
+    assert empty.search(query("ab").prefix(true)).total == 0
+    assert empty.search(query("ab").fuzzy(2)).total == 0
+    assert !empty.remove("nope")
+}
+
+test "negative: scoped expansion not crowded out by other tenant" {
+    // Tenant b fills the global lexicographically-first 32 prefix
+    // expansions and the nearest 32 fuzzy expansions; tenant a's own
+    // matching terms sit beyond both caps. Scoped expansion must
+    // spend its cap on in-scope terms, as a per-tenant index would.
+    let idx = Index.new()
+    let body = ""
+    let i: u64 = 0
+    loop {
+        if i >= 40 { break }
+        if i < 10 { body.push("pref0${i} ") } else { body.push("pref${i} ") }
+        i = i + 1
+    }
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    i = 0
+    loop {
+        if i >= 36 { break }
+        body.push("searc${letters[i..i + 1]} ")
+        i = i + 1
+    }
+    let _ = idx.add(doc("b1", "other", body).with_field("tenant", "b").with_field("kind", "hidden"))
+    let _ = idx.add(doc("a1", "mine", "pref99 searzz").with_field("tenant", "a").with_field("kind", "notes"))
+    let scope = field("tenant", "a")
+    let prefixed = idx.search_scoped(scope, query("pref").prefix(true))
+    assert ids(prefixed) == "a1"
+    assert joined(prefixed.hits[0].matched) == "pref99"
+    let fuzzed = idx.search_scoped(scope, query("search").fuzzy(2))
+    assert ids(fuzzed) == "a1"
+    assert joined(fuzzed.hits[0].matched) == "searzz"
+    assert idx.search_scoped(scope, query("pref").prefix(true).require_all(true)).total == 1
+    // Faceting on the scope field is suppressed scoped, even when a
+    // document carries several scope values; other facets still work.
+    let _ = idx.add(doc("a2", "shared", "pref98").with_field("tenant", "a")
+        .with_field("tenant", "b").with_field("kind", "notes"))
+    let faceted = idx.search_scoped(scope, query("").facet("tenant").facet("TENANT").facet("kind"))
+    assert faceted.total == 2
+    assert faceted.facets.len() == 1
+    assert faceted.facets[0].field == "kind"
+    assert faceted.facets[0].count == 2
+    // Unscoped faceting still sees every value.
+    assert idx.search(query("").facet("tenant")).facets.len() == 2
+    // Scoped document frequency is not a cross-tenant oracle.
+    assert idx.document_frequency("pref00") == 1
+    assert idx.document_frequency_scoped(scope, "pref00") == 0
+    assert idx.document_frequency_scoped(scope, "pref99") == 1
+    assert idx.document_frequency_scoped(field("", "a"), "pref99") == 0
+    assert idx.document_frequency_scoped(field("TENANT", "A"), "pref99") == 1
+}
+
+test "negative: query text is not a query language" {
+    let idx = Index.new()
+    let _ = idx.add(doc("a1", "mine", "hello world").with_field("tenant", "a").with_field("kind", "notes"))
+    let _ = idx.add(doc("b1", "other", "hello secret").with_field("tenant", "b").with_field("kind", "hidden"))
+    let scope = field("tenant", "a")
+    // Field syntax, boolean operators, wildcards, and +/- prefixes
+    // are literal tokens, never operators that widen the scope.
+    assert idx.search_scoped(scope, query("tenant:b")).total == 0
+    assert idx.search_scoped(scope, query("\" OR secret")).total == 0
+    assert idx.search_scoped(scope, query("secr*")).total == 0
+    assert idx.search_scoped(scope, query("secr").prefix(true)).total == 0
+    assert idx.search_scoped(scope, query("-secret")).total == 0
+    assert ids(idx.search_scoped(scope, query("+hello"))) == "a1"
+    assert idx.search(query("").filter("kind", "notes OR hidden")).total == 0
+    // A homograph field name matches nothing (fail closed), and a
+    // facet name carrying a newline is skipped, not interpreted.
+    assert idx.search(query("").filter("tenаnt", "a")).total == 0
+    let faceted = idx.search(query("").facet("tenant\nkind"))
+    assert faceted.total == 2
+    assert faceted.facets.is_empty()
+    // Scope values compare case-folded but otherwise exactly: a
+    // zero-width disguise does not match the real tenant.
+    assert ids(idx.search_scoped(field("tenant", "A"), query(""))) == "a1"
+    assert idx.search_scoped(field("tenant", "a​"), query("")).total == 0
+    assert idx.search_scoped(field("tenant", "a "), query("")).total == 0
+}
+
+test "unicode casefold tokenizer and fields" {
+    assert std.text.join(tokenize("ΑΛΦΑ αλφα ПРИВЕТ привет ՀԱՅԵՐԵՆ հայերեն"), ",")
+        == "αλφα,αλφα,привет,привет,հայերեն,հայերեն"
+    assert std.text.join(tokenize("ΟΔΟΣ οδος ΆΛΦΑ άλφα"), ",") == "οδοσ,οδοσ,αλφα,αλφα"
+    assert std.text.join(tokenize("ＳＥＡＲＣＨ１２３ straße STRASSE İstanbul ﬁle K"), ",")
+        == "search123,strasse,strasse,istanbul,file,k"
+    // Invisible format characters cannot disguise a term, and
+    // non-ASCII punctuation/emoji separate instead of gluing.
+    assert std.text.join(tokenize("sea­rch sea⁠rch sea‮rch sea️rch"), ",")
+        == "search,search,search,search"
+    assert std.text.join(tokenize("hello—world hello。world hello👋world"), ",")
+        == "hello,world,hello,world,hello,world"
+    assert fold_case("CAFÉ straße ΑΛΦΑ") == "café strasse αλφα"
+    let idx = Index.new()
+    let _ = idx.add(doc("a", "ΑΛΦΑ report", "ПРИВЕТ world")
+        .with_field("kind", "CAFÉ").with_field("city", "straße"))
+    let _ = idx.add(doc("b", "other", "plain").with_field("kind", "café"))
+    assert ids(idx.search(query("αλφα"))) == "a"
+    assert ids(idx.search(query("привет"))) == "a"
+    assert ids(idx.search(query("").filter("kind", "café"))) == "a,b"
+    assert ids(idx.search(query("").filter("KIND", "CAFÉ"))) == "a,b"
+    assert ids(idx.search(query("").filter("city", "STRASSE"))) == "a"
+    // Accents still distinguish field values: cafe is not café.
+    assert idx.search(query("").filter("kind", "cafe")).total == 0
+    let faceted = idx.search(query("").facet("kind"))
+    assert faceted.facets.len() == 1
+    assert faceted.facets[0].count == 2
+    assert idx.suggest("αλ", 10).contains("αλφα")
+    assert idx.document_frequency("ΑΛΦΑ") == 1
+}
+
+test "negative: facet quota clamps direct mutation" {
+    let idx = Index.new()
+    let _ = idx.add(doc("a", "t", "hello").with_field("kind", "notes"))
+    // A directly-mutated facet list far beyond MAX_FACET_FIELDS is
+    // clamped to its first entries, not walked in full.
+    let q = query("")
+    let i: u64 = 0
+    loop {
+        if i >= 200000 { break }
+        q.facet_fields.push("kind")
+        i = i + 1
+    }
+    let start = std.perf.now_ns()
+    let r = idx.search(q)
+    let ms = (std.perf.now_ns() - start) / 1000000
+    assert r.total == 1
+    assert r.facets.len() == 1
+    assert ms < 500
+    let scoped = idx.search_scoped(field("kind", "notes"), q)
+    assert scoped.total == 1
+    // Entries past the clamp are not examined at all, matching the
+    // filter clamp: 16 invalid names first means no facet is counted.
+    let buried = query("")
+    i = 0
+    loop {
+        if i >= MAX_FACET_FIELDS { break }
+        buried.facet_fields.push("")
+        i = i + 1
+    }
+    buried.facet_fields.push("kind")
+    assert idx.search(buried).facets.is_empty()
+    assert idx.search_checked(buried) is .Err(_)
+}
+
+test "negative: candidate scoring equals fresh build after churn" {
+    // Many slots, most tombstoned, survivors replaced: candidate-
+    // sparse scoring must reproduce a fresh build's totals, order,
+    // exact scores, matched terms, and facets.
+    let idx = Index.new()
+    let i: u64 = 0
+    loop {
+        if i >= 60 { break }
+        let _ = idx.add(doc("d${i}", "ranking search ${i}", "rank ranking ranked filler${i}")
+            .with_field("kind", if i % 2 == 0 { "even" } else { "odd" })
+            .with_field("tenant", if i % 3 == 0 { "x" } else { "y" }))
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= 60 { break }
+        if i % 4 != 0 { assert idx.remove("d${i}") }
+        i = i + 1
+    }
+    let _ = idx.add(doc("d4", "ranking replaced", "rank search search")
+        .with_field("kind", "even").with_field("tenant", "x"))
+    let fresh = Index.new()
+    i = 0
+    loop {
+        if i >= 60 { break }
+        if i % 4 == 0 && i != 4 {
+            let _ = fresh.add(doc("d${i}", "ranking search ${i}", "rank ranking ranked filler${i}")
+                .with_field("kind", if i % 2 == 0 { "even" } else { "odd" })
+                .with_field("tenant", if i % 3 == 0 { "x" } else { "y" }))
+        }
+        i = i + 1
+    }
+    let _ = fresh.add(doc("d4", "ranking replaced", "rank search search")
+        .with_field("kind", "even").with_field("tenant", "x"))
+    assert idx.doc_count() == fresh.doc_count()
+    for q in [query("ranking"), query("rank ranking").prefix(true).fuzzy(1),
+        query("rank search").require_all(true), query("").facet("kind"),
+        query("ranking").facet("kind").limit(3).offset(2),
+        query("serch").fuzzy(2)] {
+        let left = idx.search(q)
+        let right = fresh.search(q)
+        assert left.total == right.total
+        assert ids(left) == ids(right)
+        assert left.facets.len() == right.facets.len()
+        let j: u64 = 0
+        loop {
+            if j >= left.hits.len() { break }
+            assert left.hits[j].score == right.hits[j].score
+            assert joined(left.hits[j].matched) == joined(right.hits[j].matched)
+            j = j + 1
+        }
+        j = 0
+        loop {
+            if j >= left.facets.len() { break }
+            assert left.facets[j].value == right.facets[j].value
+            assert left.facets[j].count == right.facets[j].count
+            j = j + 1
+        }
+    }
+    let scoped_left = idx.search_scoped(field("tenant", "x"),
+        query("rank").prefix(true).facet("kind"))
+    let scoped_right = fresh.search_scoped(field("tenant", "x"),
+        query("rank").prefix(true).facet("kind"))
+    assert scoped_left.total == scoped_right.total
+    assert ids(scoped_left) == ids(scoped_right)
+    assert scoped_left.hits[0].score == scoped_right.hits[0].score
+    assert joined(scoped_left.hits[0].matched) == joined(scoped_right.hits[0].matched)
+}
+
+@timeout(ms: 120000)
+test "perf: rare query ignores slot and tombstone count" {
+    // 20,000 slots, one rare term: candidate-sparse scoring pays for
+    // the rare posting list, not for allocating/scanning every slot.
+    // The slot-indexed form needed ~14 ms per such query here.
+    let idx = Index.new()
+    let i: u64 = 0
+    loop {
+        if i >= 20000 { break }
+        let _ = idx.add(doc("d${i}", "common", "filler${i}"))
+        i = i + 1
+    }
+    let _ = idx.add(doc("rare1", "zzrare", "zzrare"))
+    let start = std.perf.now_ns()
+    let r: u64 = 0
+    loop {
+        if r >= 200 { break }
+        assert idx.search(query("zzrare")).total == 1
+        assert idx.search(query("zzrare").prefix(true)).total == 1
+        r = r + 1
+    }
+    let live_ms = (std.perf.now_ns() - start) / 1000000
+    assert live_ms < 1000
+    i = 0
+    loop {
+        if i >= 20000 { break }
+        assert idx.remove("d${i}")
+        i = i + 1
+    }
+    assert idx.doc_count() == 1
+    let tomb_start = std.perf.now_ns()
+    r = 0
+    loop {
+        if r >= 200 { break }
+        assert idx.search(query("zzrare")).total == 1
+        assert idx.search(query("")).total == 1
+        r = r + 1
+    }
+    let tomb_ms = (std.perf.now_ns() - tomb_start) / 1000000
+    assert tomb_ms < 1000
+}
+
+@timeout(ms: 120000)
+test "perf: trie expansion and remove ignore vocabulary and corpus size" {
+    // ~80k distinct terms across 200 documents sharing one common
+    // term, plus a rare prefix neighborhood. A vocabulary scan per
+    // expansion (the old design) pays ~80k term checks — with a
+    // capped edit-distance allocation for most of them — on every
+    // iteration below; a corpus rebuild per remove pays ~80k token
+    // re-adds. The trie walks and the incremental remove pay only
+    // for the neighborhood / the one document.
+    let idx = Index.new()
+    let victim_body = ""
+    let d: u64 = 0
+    loop {
+        if d >= 200 { break }
+        let body = ""
+        let j: u64 = 0
+        loop {
+            if j >= 400 { break }
+            body.push("w${d}x${j} ")
+            j = j + 1
+        }
+        if d == 0 { victim_body = body.clone() }
+        let _ = idx.add(doc("doc${d}", "commonterm", body))
+        d = d + 1
+    }
+    let _ = idx.add(doc("rare", "zzrare zzrarex zzrarey", "commonterm"))
+    assert idx.term_count() > 80000
+    assert idx.document_frequency("commonterm") == 201
+    let start_ns = std.perf.now_ns()
+    let r: u64 = 0
+    loop {
+        if r >= 200 { break }
+        assert idx.suggest("zzrare", 10).len() == 3
+        assert idx.search(query("zzrare").prefix(true)).total == 1
+        assert idx.search(query("zzrara").fuzzy(1)).total == 1
+        assert idx.suggest("zz", 2).len() == 2
+        r = r + 1
+    }
+    let query_ms = (std.perf.now_ns() - start_ns) / 1000000
+    assert query_ms < 2000
+    let remove_start_ns = std.perf.now_ns()
+    let c: u64 = 0
+    loop {
+        if c >= 200 { break }
+        assert idx.remove("doc0")
+        let _ = idx.add(doc("doc0", "commonterm", victim_body))
+        c = c + 1
+    }
+    let remove_ms = (std.perf.now_ns() - remove_start_ns) / 1000000
+    assert remove_ms < 2000
+    assert idx.doc_count() == 201
+    assert idx.document_frequency("commonterm") == 201
+    assert idx.search(query("zzrare")).total == 1
+}
+
+
+test "negative: scoped bm25 stats isolated from other tenant" {
+    // Scoped scores/order/facets/suggestions must equal an index
+    // containing tenant a alone, however tenant b grows or shrinks:
+    // global N/df/avgdl would let b move and be probed through a.
+    let idx = Index.new()
+    let _ = idx.add(doc("a1", "alpha report", "alpha alpha ranking")
+        .with_field("tenant", "a").with_field("kind", "notes"))
+    let _ = idx.add(doc("a2", "alpha", "alpha filler filler filler")
+        .with_field("tenant", "a").with_field("kind", "guide"))
+    let _ = idx.add(doc("a3", "ranking", "ranking alpha")
+        .with_field("tenant", "a").with_field("kind", "notes"))
+    let fresh = Index.new()
+    let _ = fresh.add(doc("a1", "alpha report", "alpha alpha ranking")
+        .with_field("tenant", "a").with_field("kind", "notes"))
+    let _ = fresh.add(doc("a2", "alpha", "alpha filler filler filler")
+        .with_field("tenant", "a").with_field("kind", "guide"))
+    let _ = fresh.add(doc("a3", "ranking", "ranking alpha")
+        .with_field("tenant", "a").with_field("kind", "notes"))
+    let scope = field("tenant", "a")
+    let i: u64 = 0
+    loop {
+        if i >= 50 { break }
+        let _ = idx.add(doc("b${i}", "alpha alpha alpha", "alpha ranking ranking ranking")
+            .with_field("tenant", "b").with_field("kind", "hidden"))
+        i = i + 1
+    }
+    for q in [query("alpha"), query("alp").prefix(true), query("alpa").fuzzy(1),
+        query("alpha ranking").facet("kind"), query("").facet("kind")] {
+        let scoped = idx.search_scoped(scope, q)
+        let alone = fresh.search(q)
+        assert scoped.total == alone.total
+        assert ids(scoped) == ids(alone)
+        assert scoped.facets.len() == alone.facets.len()
+        let j: u64 = 0
+        loop {
+            if j >= scoped.hits.len() { break }
+            assert scoped.hits[j].score == alone.hits[j].score
+            assert joined(scoped.hits[j].matched) == joined(alone.hits[j].matched)
+            j = j + 1
+        }
+    }
+    assert joined(idx.suggest_scoped(scope, "alp", 10)) == joined(fresh.suggest("alp", 10))
+    assert idx.doc_count_scoped(scope) == 3
+    assert idx.avg_doc_len_scoped(scope) == fresh.avg_doc_len()
+    assert idx.document_frequency_scoped(scope, "alpha") == fresh.document_frequency("alpha")
+    assert idx.doc_count_scoped(field("", "a")) == 0
+    // Removing tenant b documents does not move tenant a either.
+    i = 0
+    loop {
+        if i >= 50 { break }
+        assert idx.remove("b${i}")
+        i = i + 1
+    }
+    let after = idx.search_scoped(scope, query("alpha"))
+    let alone = fresh.search(query("alpha"))
+    assert ids(after) == ids(alone)
+    assert after.hits[0].score == alone.hits[0].score
+}
+
+test "negative: suggest scoped cost does not fold other tenant fields" {
+    // Other-tenant documents with many large fields under the
+    // prefix: scoped suggest/browse/prefix must use O(1) membership,
+    // not fold every field of every candidate document per call.
+    let idx = Index.new()
+    let _ = idx.add(doc("a1", "sharedmine", "x").with_field("tenant", "a"))
+    let i: u64 = 0
+    loop {
+        if i >= 500 { break }
+        let d = doc("b${i}", "shared${i}", "x").with_field("tenant", "b")
+        let j: u64 = 0
+        loop {
+            if j >= 20 { break }
+            d = d.with_field("f${j}", repeat_str("value", 50))
+            j = j + 1
+        }
+        let _ = idx.add(d)
+        i = i + 1
+    }
+    let scope = field("tenant", "a")
+    let start = std.perf.now_ns()
+    let r: u64 = 0
+    loop {
+        if r >= 50 { break }
+        assert joined(idx.suggest_scoped(scope, "shared", 1)) == "sharedmine"
+        assert idx.search_scoped(scope, query("")).total == 1
+        assert idx.search_scoped(scope, query("shared").prefix(true)).total == 1
+        r = r + 1
+    }
+    let ms = (std.perf.now_ns() - start) / 1000000
+    assert ms < 500
+}
+
+test "negative: unicode fold bypass combining format emoji math" {
+    // Invisible disguises inside a term are dropped, whatever
+    // script the combining/format character comes from.
+    assert joined(tokenize("sea󠁡rch")) == "search"
+    assert joined(tokenize("sea҇rch")) == "search"
+    assert joined(tokenize("seaًrch")) == "search"
+    assert joined(tokenize("sea֑rch")) == "search"
+    assert joined(tokenize("sea᠋rch")) == "search"
+    assert joined(tokenize("sea؀rch")) == "search"
+    assert joined(tokenize("sea‮rch")) == "search"
+    // Emoji/symbol sequences separate instead of gluing words.
+    assert joined(tokenize("hello👩‍💻world")) == "hello,world"
+    assert joined(tokenize("hello㊗world")) == "hello,world"
+    assert joined(tokenize("hello⠁world")) == "hello,world"
+    assert joined(tokenize("hello²world")) == "hello,world"
+    // Styled/case variants fold to the plain term.
+    assert joined(tokenize("𝐬𝐞𝐚𝐫𝐜𝐡")) == "search"
+    assert joined(tokenize("Ɔ")) == joined(tokenize("ɔ"))
+    assert joined(tokenize("Ἀ")) == joined(tokenize("ἀ"))
+    assert joined(tokenize("Ґ")) == joined(tokenize("ґ"))
+    assert joined(tokenize("ℂ")) == "c"
+    // Composed and decomposed field values are one value.
+    assert fold_case("café") == "café"
+    assert fold_case("café") == fold_case("café")
+    assert fold_case("가") == fold_case("가")
+    let idx = Index.new()
+    let _ = idx.add(doc("a", "t", "body").with_field("kind", "café"))
+    let _ = idx.add(doc("b", "t", "body").with_field("kind", "café"))
+    assert ids(idx.search(query("").filter("kind", "café"))) == "a,b"
+    let faceted = idx.search(query("").facet("kind"))
+    assert faceted.facets.len() == 1
+    assert faceted.facets[0].count == 2
+    // Format characters cannot mint spoof ids or field names.
+    assert idx.add(doc("adm‮in", "t", "body")) is .Err(_)
+    assert idx.add(doc("ok", "t", "body").with_field("ten​ant", "a")) is .Err(_)
+    assert idx.doc_count() == 2
+}
+
+test "negative: facet values capped and checked parity" {
+    // High-cardinality facets cannot drive unbounded output, even
+    // at limit 0, and filters cannot widen the facet clamp.
+    let idx = Index.new()
+    let i: u64 = 0
+    loop {
+        if i >= 2000 { break }
+        let _ = idx.add(doc("d${i}", "t", "common").with_field("kind", "v${i}"))
+        i = i + 1
+    }
+    let r = idx.search(query("common").facet("kind").limit(0))
+    assert r.total == 2000
+    assert r.facets.len() == MAX_FACET_VALUES
+    let q = query("")
+    i = 0
+    loop {
+        if i >= 100 { break }
+        q.filters.push(field("kind", "v1"))
+        q.facet_fields.push("kind")
+        i = i + 1
+    }
+    // Over-cap filters fail closed (empty), facets included:
+    // clamping the filter list would broaden the query.
+    let clamped = idx.search(q)
+    assert clamped.total == 0
+    assert clamped.facets.len() == 0
+    assert idx.search_checked(q) is .Err(_)
+    // Scoped checked rejects over-limit terms like plain checked.
+    let big = ""
+    i = 0
+    loop {
+        if i >= 40 { break }
+        big.push("term${i} ")
+        i = i + 1
+    }
+    assert idx.search_scoped_checked(field("kind", "v1"), query(big)) is .Err(_)
+    assert idx.search_checked(query(big)) is .Err(_)
+}
+
+test "negative: expansion cap fairness by coverage" {
+    // A flood of one-document terms cannot crowd a frequent term
+    // out of the prefix or fuzzy expansion cap.
+    let idx = Index.new()
+    let body = ""
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        if i < 10 { body.push("pref0${i} ") } else { body.push("pref${i} ") }
+        i = i + 1
+    }
+    let letters = "abcdefgijklmnopqrstuvwxyz0123456789"
+    i = 0
+    loop {
+        if i >= 32 { break }
+        body.push("searc${letters[i..i + 1]} ")
+        i = i + 1
+    }
+    let _ = idx.add(doc("attacker", "x", body).with_field("tenant", "b"))
+    i = 0
+    loop {
+        if i >= 20 { break }
+        let _ = idx.add(doc("victim${i}", "pref99 searzz", "pref99 searzz")
+            .with_field("tenant", "a"))
+        i = i + 1
+    }
+    let prefixed = idx.search(query("pref").prefix(true).limit(100))
+    assert prefixed.total == 21
+    assert ids(prefixed).contains("victim0")
+    let fuzzed = idx.search(query("search").fuzzy(2).limit(100))
+    assert fuzzed.total == 21
+    assert ids(fuzzed).contains("victim0")
+    // Caps still bound matched terms per hit.
+    assert prefixed.hits[0].matched.len() <= MAX_EXPANSIONS
+    assert fuzzed.hits[0].matched.len() <= MAX_EXPANSIONS
+    // Scoped, the frequent in-scope terms win outright.
+    let scope = field("tenant", "a")
+    assert idx.search_scoped(scope, query("pref").prefix(true)).total == 20
+    assert idx.search_scoped(scope, query("search").fuzzy(2)).total == 20
+}
+
+test "negative: persistence crafted strict duplicate spoof" {
+    // Legacy v1 loads only through the explicit legacy opt-in,
+    // never through the default or strict forms: stripping the
+    // checksum is a downgrade default callers refuse.
+    let legacy = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\"x\",\"title\":\"t\",\"body\":\"oldformat\",\"fields\":[]}]}"
+    assert Index.from_json(legacy) is .Err(_)
+    assert Index.from_json_strict(legacy) is .Err(_)
+    assert Index.from_json_legacy(legacy) is .Ok(_)
+    let idx = sample()
+    assert Index.from_json_strict(idx.to_json()) is .Ok(_)
+    assert Index.from_json_strict(idx.to_json().replace("Search engines", "Hacked engines")) is .Err(_)
+    // Duplicate ids are rejected even with a valid checksum.
+    let payload = Persisted {
+        version: 2, k1: 1.2, b: 0.75, stopwords: true,
+        documents: [doc("a", "t", "one"), doc("a", "t", "two")],
+    }
+    let crafted = std.json.encode(PersistedV2 {
+        version: 2, k1: 1.2, b: 0.75, stopwords: true,
+        documents: payload.documents.clone(),
+        checksum: payload_checksum(payload),
+    })
+    assert Index.from_json_strict(crafted) is .Err(_)
+    assert Index.from_json(crafted) is .Err(_)
+    // Spoof-format and C1-control ids are rejected on load.
+    let bidi = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\"adm\\u202ein\",\"title\":\"t\",\"body\":\"x\",\"fields\":[]}]}"
+    assert Index.from_json(bidi) is .Err(_)
+    assert Index.from_json_legacy(bidi) is .Err(_)
+    let c1 = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\"a\\u0085b\",\"title\":\"t\",\"body\":\"x\",\"fields\":[]}]}"
+    assert Index.from_json(c1) is .Err(_)
+    assert Index.from_json_legacy(c1) is .Err(_)
+    // Slot overflow: an over-capacity batch changes nothing.
+    let batch = Vec.new<Document>()
+    let i: u64 = 0
+    loop {
+        if i > MAX_DOCS { break }
+        batch.push(doc("x", "t", "b"))
+        i = i + 1
+    }
+    assert idx.add_all(batch) is .Err(_)
+    assert idx.doc_count() == 4
+}
+
+test "negative: delete replace churn does not resurrect scoped state" {
+    let idx = Index.new()
+    let _ = idx.add(doc("x", "alpha", "one").with_field("tenant", "a").with_field("kind", "old"))
+    let _ = idx.add(doc("y", "beta", "two").with_field("tenant", "b").with_field("kind", "keep"))
+    assert idx.remove("x")
+    let _ = idx.add(doc("x", "gamma", "three").with_field("tenant", "b").with_field("kind", "moved"))
+    let _ = idx.add(doc("x", "delta", "four").with_field("tenant", "a").with_field("kind", "newer"))
+    assert idx.search(query("alpha")).total == 0
+    assert idx.search(query("gamma")).total == 0
+    assert idx.suggest("alp", 10).is_empty()
+    assert idx.suggest("gam", 10).is_empty()
+    assert idx.search_scoped(field("tenant", "b"), query("delta")).total == 0
+    assert idx.search_scoped(field("tenant", "a"), query("delta")).total == 1
+    assert idx.doc_count_scoped(field("tenant", "a")) == 1
+    assert idx.doc_count_scoped(field("tenant", "b")) == 1
+    assert idx.document_frequency_scoped(field("tenant", "b"), "delta") == 0
+    let faceted = idx.search_scoped(field("tenant", "a"), query("").facet("kind"))
+    assert faceted.facets.len() == 1
+    assert faceted.facets[0].value == "newer"
+    assert !idx.to_json().contains("alpha")
+    assert !idx.to_json().contains("gamma")
+    // Churn the same id/tenant repeatedly: counts and scores stay
+    // exactly the fresh-build values, nothing accumulates.
+    let c: u64 = 0
+    loop {
+        if c >= 100 { break }
+        assert idx.remove("x")
+        let _ = idx.add(doc("x", "delta", "four").with_field("tenant", "a").with_field("kind", "newer"))
+        c = c + 1
+    }
+    assert idx.doc_count() == 2
+    assert idx.doc_count_scoped(field("tenant", "a")) == 1
+    let fresh = Index.new()
+    let _ = fresh.add(doc("x", "delta", "four").with_field("tenant", "a").with_field("kind", "newer"))
+    let scoped = idx.search_scoped(field("tenant", "a"), query("delta"))
+    assert scoped.hits[0].score == fresh.search(query("delta")).hits[0].score
+    idx.clear()
+    assert idx.doc_count_scoped(field("tenant", "a")) == 0
+    assert idx.search_scoped(field("tenant", "a"), query("")).total == 0
+    assert idx.suggest_scoped(field("tenant", "a"), "del", 10).is_empty()
+}
+
+test "priv-sealing index scope and tombstone invariant" {
+    let idx = Index.new()
+    let _ = idx.add(doc("a", "delta", "one").with_field("tenant", "a"))
+    let _ = idx.add(doc("b", "delta", "two").with_field("tenant", "b"))
+    assert idx.doc_count() == 2
+    assert idx.doc_count_scoped(field("tenant", "a")) == 1
+    assert idx.remove("a")
+    assert idx.doc_count() == 1 && !idx.contains("a")
+    assert idx.doc_count_scoped(field("tenant", "a")) == 0
+    assert idx.search_scoped(field("tenant", "a"), query("delta")).total == 0
+    assert idx.search_scoped(field("tenant", "b"), query("delta")).total == 1
+}
+
+test "negative: scoped filter cannot probe other scope values" {
+    // Faceting on the scope field was already suppressed; a query
+    // filter on it must not become the co-membership oracle instead.
+    let idx = Index.new()
+    let _ = idx.add(doc("x", "shared doc", "alpha")
+        .with_field("tenant", "a").with_field("tenant", "b").with_field("kind", "notes"))
+    let _ = idx.add(doc("y", "only a", "alpha")
+        .with_field("tenant", "a").with_field("kind", "notes"))
+    let scope = field("tenant", "a")
+    assert idx.search_scoped(scope, query("").filter("tenant", "b")).total == 0
+    assert idx.search_scoped(scope, query("alpha").filter("TENANT", "B")).total == 0
+    assert idx.search_scoped_checked(scope, query("").filter("tenant", "b")) is .Err(_)
+    // Repeating the scope value, and filtering other fields, still work.
+    assert idx.search_scoped(scope, query("").filter("tenant", "A")).total == 2
+    assert idx.search_scoped(scope, query("").filter("kind", "notes")).total == 2
+    assert idx.search_scoped_checked(scope, query("").filter("tenant", "a")) is .Ok(_)
+    // Unscoped search keeps plain AND semantics over both values.
+    assert idx.search(query("").filter("tenant", "b")).total == 1
+}
+
+test "negative: fuzzy and edit distance count codepoints not bytes" {
+    let idx = Index.new()
+    let _ = idx.add(doc("g", "t", "ΑΛΦΑ"))
+    let _ = idx.add(doc("h", "t", "привет"))
+    // One missing/substituted letter is one edit in any script.
+    assert idx.search(query("αλφ").fuzzy(1)).total == 1
+    assert idx.search(query("αλφώ").fuzzy(1)).total == 1
+    assert idx.search(query("приве").fuzzy(1)).total == 1
+    assert idx.search(query("αλ").fuzzy(1)).total == 0
+    assert edit_distance("α", "ώ") == 1
+    assert edit_distance("αλφα", "αλφ") == 1
+    assert edit_distance("kitten", "sitting") == 3
+    assert edit_distance_capped("αλφα", "αλφώ", 0) == 1
+    // Scoped fuzzy uses the same codepoint distance.
+    let scoped = Index.new()
+    let _ = scoped.add(doc("g", "t", "ΑΛΦΑ").with_field("tenant", "a"))
+    assert scoped.search_scoped(field("tenant", "a"), query("αλφ").fuzzy(1)).total == 1
+}
+
+test "negative: token truncation never splices head and tail" {
+    let a127 = repeat_str("a", 127)
+    // The two-byte alpha does not fit in the last byte; the b after
+    // it must not fill the gap and collide with a different term.
+    assert joined(tokenize("${a127}αb")) == a127
+    assert joined(tokenize("${a127}αb")) != joined(tokenize("${a127}b"))
+    assert joined(tokenize("${a127}b")) == "${a127}b"
+    // A folded expansion that fits exactly is kept whole.
+    let a126 = repeat_str("a", 126)
+    assert joined(tokenize("${a126}ßx")) == "${a126}ss"
+    // Truncation resets at the next separator.
+    assert joined(tokenize("${a127}αb next")) == "${a127},next"
+}
+
+test "negative: vietnamese and extended latin fold composed decomposed" {
+    // Multi-mark decomposed forms compose to the precomposed letter.
+    assert fold_case("ế") == fold_case("ế")
+    assert fold_case("ậ") == fold_case("ậ")
+    assert fold_case("ậ") == fold_case("ậ")
+    assert fold_case("ḍ") == fold_case("ḍ")
+    assert fold_case("Ạ") == fold_case("ạ")
+    assert fold_case("TIẾNG") == fold_case("tiếng")
+    // Tokens fold Extended-A/Additional accents to the ASCII base,
+    // composed and decomposed alike.
+    assert joined(tokenize("tiếng")) == "tieng"
+    assert joined(tokenize("tiếng")) == "tieng"
+    assert joined(tokenize("Łódź")) == "lodz"
+    assert joined(tokenize("œuvre")) == "oeuvre"
+    assert joined(tokenize("ḍ")) == "d"
+    let idx = Index.new()
+    let _ = idx.add(doc("v", "t", "tiếng việt").with_field("kind", "Ạ"))
+    assert idx.search(query("tieng viet")).total == 1
+    assert idx.search(query("").filter("kind", "ạ")).total == 1
+    assert joined(idx.suggest("tie", 10)) == "tieng"
+}
+
+test "negative: field values reject edge whitespace and replacement ids" {
+    let idx = Index.new()
+    // "a " must not mint a lookalike tenant distinct from "a".
+    assert idx.add(doc("x", "t", "alpha").with_field("tenant", "a ")) is .Err(_)
+    assert idx.add(doc("x", "t", "alpha").with_field("tenant", " a")) is .Err(_)
+    let _ = idx.add(doc("x", "t", "alpha").with_field("tenant", "a"))
+    assert idx.search(query("").filter("tenant", "a ")).total == 0
+    assert idx.search_scoped(field("tenant", "a "), query("")).total == 0
+    assert idx.search_scoped(field("tenant", "a"), query("")).total == 1
+    // U+FFFD identifiers are rejected, including the lone-surrogate
+    // mangling crafted JSON decodes to; values may still carry it.
+    assert idx.add(doc("a�b", "t", "alpha")) is .Err(_)
+    assert idx.add(doc("y", "t", "alpha").with_field("ten�ant", "a")) is .Err(_)
+    assert idx.add(doc("y", "t", "alpha").with_field("kind", "a�b")) is .Ok(_)
+    let surrogate = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\"a\\ud800b\",\"title\":\"t\",\"body\":\"x\",\"fields\":[]}]}"
+    assert Index.from_json(surrogate) is .Err(_)
+    assert Index.from_json_legacy(surrogate) is .Err(_)
+    assert idx.doc_count() == 2
+}
+
+test "negative: naive scan skips invalid and duplicate documents" {
+    let docs = Vec.new<Document>()
+    docs.push(doc("x", "t", repeat_str("word ", 300000)))
+    docs.push(doc("x", "t", "word"))
+    docs.push(doc("y", "t", "word word"))
+    docs.push(doc("y", "t", "unrelated"))
+    docs.push(doc("bad id ", "t", "word"))
+    let hits = naive_search(docs, "word", 10)
+    // Oversized x is skipped (the valid later x counts), y keeps
+    // its last version, the padded id never appears.
+    assert hits.len() == 1
+    assert hits[0].id == "x"
+}
+
+test "negative: delete all leaves no scoped or suggest residue" {
+    let idx = Index.new()
+    let _ = idx.add(doc("x", "alpha", "beta").with_field("tenant", "a").with_field("kind", "k1"))
+    let _ = idx.add(doc("y", "alpha", "gamma").with_field("tenant", "a").with_field("kind", "k2"))
+    assert idx.remove("x")
+    assert idx.remove("y")
+    assert idx.suggest("alp", 10).is_empty()
+    assert idx.suggest_scoped(field("tenant", "a"), "alp", 10).is_empty()
+    assert idx.search(query("")).total == 0
+    assert idx.search(query("").facet("kind")).facets.is_empty()
+    assert idx.doc_count() == 0
+    assert idx.term_count() == 0
+    assert idx.avg_doc_len() == 0.0
+    assert idx.doc_count_scoped(field("tenant", "a")) == 0
+    // Huge offsets page to empty without overflow, checked too.
+    let _ = idx.add(doc("z", "alpha", "beta"))
+    let paged = idx.search(query("").offset(18446744073709551615))
+    assert paged.total == 1
+    assert paged.hits.is_empty()
+    assert idx.search_checked(query("").offset(18446744073709551615)) is .Ok(_)
+}
+
+test "negative: edit distance bounded caps work and input" {
+    assert (edit_distance_bounded("kitten", "sitting", 3) ?? 999) == 3
+    assert (edit_distance_bounded("kitten", "sitting", 2) ?? 999) == 999
+    assert (edit_distance_bounded("search", "search", 0) ?? 999) == 0
+    assert (edit_distance_bounded("", "abc", 3) ?? 999) == 3
+    assert (edit_distance_bounded("", "abc", 2) ?? 999) == 999
+    // Codepoints, not bytes, same as edit_distance.
+    assert (edit_distance_bounded("αλφα", "αλφώ", 1) ?? 999) == 1
+    // A huge cap is clamped, not an overflow or a wider budget.
+    assert (edit_distance_bounded("kitten", "sitting", 18446744073709551615) ?? 999) == 3
+    // Oversized input is refused even when identical (distance 0):
+    // the bound is on work, checked before any table is built.
+    let at_bound = repeat_str("a", MAX_EDIT_DISTANCE_INPUT_BYTES)
+    assert (edit_distance_bounded(at_bound, at_bound, 0) ?? 999) == 0
+    let over_bound = repeat_str("a", MAX_EDIT_DISTANCE_INPUT_BYTES + 1)
+    assert (edit_distance_bounded(over_bound, over_bound, 0) ?? 999) == 999
+    assert (edit_distance_bounded("a", over_bound, MAX_EDIT_DISTANCE_INPUT_BYTES) ?? 999) == 999
+    // The exact unbounded form is unchanged for compatibility.
+    assert edit_distance("kitten", "sitting") == 3
+}
+
+test "negative: overlapping expansions score once at max weight" {
+    let idx = Index.new()
+    let _ = idx.add(doc("x", "ranking", "ranking"))
+    let _ = idx.add(doc("y", "cooking", "rice"))
+    let exact = idx.search(query("ranking"))
+    assert exact.total == 1
+    // "rank" prefix-expands to ranking at 0.75 and "ranking" hits
+    // it exact at 1.0: one contribution at the max weight, in
+    // either query order — not 1.75x the exact score.
+    let overlap = idx.search(query("rank ranking").prefix(true))
+    assert overlap.total == 1
+    assert overlap.hits[0].score == exact.hits[0].score
+    assert overlap.hits[0].matched.len() == 1
+    let reversed = idx.search(query("ranking rank").prefix(true))
+    assert reversed.hits[0].score == exact.hits[0].score
+    // Fuzzy overlap likewise: 0.5 via "rankng", 1.0 exact.
+    let fuzzy_overlap = idx.search(query("rankng ranking").fuzzy(1))
+    assert fuzzy_overlap.hits[0].score == exact.hits[0].score
+    // Two prefix terms expanding to the same term score it once.
+    let single_prefix = idx.search(query("rank").prefix(true))
+    let double_prefix = idx.search(query("ran rank").prefix(true))
+    assert double_prefix.hits[0].score == single_prefix.hits[0].score
+    // require_all still credits both query terms through the one
+    // shared expansion, and still excludes a missing term.
+    assert idx.search(query("rank ranking").prefix(true).require_all(true)).total == 1
+    assert idx.search(query("rank zzzqq").prefix(true).require_all(true)).total == 0
+}
+
+fn signing_test_key(seed: u64) -> Vec<u8> {
+    let key = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        key.push((seed + i * 7 + 1).to_u8())
+        i = i + 1
+    }
+    key
+}
+
+test "negative: signed persistence rejects rewrite and wrong key" {
+    let idx = sample()
+    let key = signing_test_key(3)
+    let signed = match idx.to_json_signed(key) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert signed.contains("\"alg\":\"hmac-sha256\"")
+    let restored = match Index.from_json_signed(signed, key) {
+        .Ok(v) => v,
+        .Err(_) => Index.new(),
+    }
+    assert restored.doc_count() == 4
+    assert ids(restored.search(query("search"))) == "a"
+    // Wrong key, and plain unsigned payloads, fail closed.
+    assert Index.from_json_signed(signed, signing_test_key(9)) is .Err(_)
+    assert Index.from_json_signed(idx.to_json(), key) is .Err(_)
+    // The checksum attack: rewrite a document AND recompute the
+    // BLAKE3 checksum so strict load accepts it — the signed
+    // envelope must still refuse, signature now stale.
+    let payload = Persisted {
+        version: 2, k1: 1.2, b: 0.75, stopwords: true,
+        documents: [doc("a", "Hacked engines", "hackedonly")],
+    }
+    let rewritten = std.json.encode(PersistedV2 {
+        version: 2, k1: 1.2, b: 0.75, stopwords: true,
+        documents: payload.documents.clone(),
+        checksum: payload_checksum(payload),
+    })
+    assert Index.from_json_strict(rewritten) is .Ok(_)
+    let forged = signed.replace("Search engines", "Hacked engines")
+    assert Index.from_json_signed(forged, key) is .Err(_)
+    // Algorithm confusion and malformed signatures are refused.
+    assert Index.from_json_signed(signed.replace("hmac-sha256", "none"), key) is .Err(_)
+    assert Index.from_json_signed(signed.replace("\"version\":1", "\"version\":2"), key) is .Err(_)
+    // Weak keys cannot sign or verify: short, and repeated-byte.
+    assert idx.to_json_signed(Vec.new<u8>()) is .Err(_)
+    let repeated = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        repeated.push(7)
+        i = i + 1
+    }
+    assert idx.to_json_signed(repeated) is .Err(_)
+    assert Index.from_json_signed(signed, repeated) is .Err(_)
+    // A legacy v1 payload is refused even correctly signed:
+    // signing must not resurrect the checksum-less format.
+    let legacy = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[]}"
+    let legacy_signed = std.json.encode(PersistedSigned {
+        version: 1, alg: "hmac-sha256",
+        payload: legacy.clone(),
+        signature: signed_mac_hex(key, legacy),
+    })
+    assert Index.from_json_signed(legacy_signed, key) is .Err(_)
+    // File forms round-trip under MemFs; wrong key fails there too.
+    provide { std.sys.MemFs } {
+        let saved = idx.save_signed("signed.json", key)?
+        assert saved is .Ok(_)
+        let loaded = Index.load_signed("signed.json", key)?
+        assert loaded is .Ok(_)
+        let wrong = Index.load_signed("signed.json", signing_test_key(9))?
+        assert wrong is .Err(_)
+    }
+}
+
+test "negative: filter overflow fails closed never broadens" {
+    let idx = Index.new()
+    let _ = idx.add(doc("a1", "alpha", "shared alpha")
+        .with_field("tenant", "a").with_field("kind", "guide"))
+    let _ = idx.add(doc("b1", "beta", "shared beta")
+        .with_field("tenant", "b").with_field("kind", "guide"))
+    // Exactly MAX_FILTERS filters still work, builder and direct.
+    let exact = query("")
+    let i: u64 = 0
+    loop {
+        if i >= MAX_FILTERS - 1 { break }
+        exact = exact.filter("kind", "guide")
+        i = i + 1
+    }
+    exact = exact.filter("tenant", "b")
+    assert exact.filters.len() == MAX_FILTERS
+    assert ids(idx.search(exact)) == "b1"
+    // Builder: a restrictive 17th filter is recorded as overflow,
+    // not dropped — the query fails closed instead of broadening
+    // to both tenants.
+    let built = query("")
+    i = 0
+    loop {
+        if i >= MAX_FILTERS { break }
+        built = built.filter("kind", "guide")
+        i = i + 1
+    }
+    built = built.filter("tenant", "b")
+    assert built.filters.len() == MAX_FILTERS + 1
+    assert idx.search(built).total == 0
+    assert idx.search_checked(built) is .Err(_)
+    // Direct mutation past the cap: restrictive and invalid 17th
+    // filters alike fail closed in plain search.
+    let direct = query("")
+    i = 0
+    loop {
+        if i >= MAX_FILTERS { break }
+        direct.filters.push(field("kind", "guide"))
+        i = i + 1
+    }
+    direct.filters.push(field("tenant", "b"))
+    assert idx.search(direct).total == 0
+    let invalid = query("")
+    i = 0
+    loop {
+        if i >= MAX_FILTERS { break }
+        invalid.filters.push(field("kind", "guide"))
+        i = i + 1
+    }
+    invalid.filters.push(field("", "x"))
+    assert idx.search(invalid).total == 0
+    // Scoped: a scope-conflicting filter past the cap fails closed
+    // instead of skipping the conflict check.
+    assert idx.search_scoped(field("tenant", "a"), direct).total == 0
+    assert idx.search_scoped_checked(field("tenant", "a"), direct) is .Err(_)
+}
+
+test "negative: persistence default strict legacy opt-in shape" {
+    let idx = sample()
+    let text = idx.to_json()
+    // Unknown top-level fields ride outside the checksum: rejected
+    // in default, strict, legacy, and signed forms alike.
+    let extra = text.replace("\"checksum\"", "\"extra\":123,\"checksum\"")
+    assert Index.from_json(extra) is .Err(_)
+    assert Index.from_json_strict(extra) is .Err(_)
+    assert Index.from_json_legacy(extra) is .Err(_)
+    let legacy = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[],\"extra\":1}"
+    assert Index.from_json_legacy(legacy) is .Err(_)
+    // An escaped spelling of a known key is not the plain key the
+    // encoder writes: fail closed rather than normalize.
+    let escaped = text.replace("\"version\"", "\"vers\\u0069on\"")
+    assert Index.from_json(escaped) is .Err(_)
+    // Document text that merely looks like JSON keys is data, not
+    // structure: it round-trips through the default load.
+    let tricky = Index.new()
+    let _ = tricky.add(doc("t", "alpha", "alpha \",\"extra\":1 {\"version\":1}"))
+    let restored = match Index.from_json(tricky.to_json()) {
+        .Ok(v) => v,
+        .Err(_) => Index.new(),
+    }
+    assert restored.doc_count() == 1
+    assert ids(restored.search(query("alpha"))) == "t"
+    // Migration path: legacy opt-in reads v1, re-saving produces a
+    // v2 file the default load accepts.
+    let old = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\"x\",\"title\":\"t\",\"body\":\"oldformat\",\"fields\":[]}]}"
+    assert Index.from_json(old) is .Err(_)
+    let migrated = match Index.from_json_legacy(old) {
+        .Ok(v) => v,
+        .Err(_) => Index.new(),
+    }
+    assert Index.from_json(migrated.to_json()) is .Ok(_)
+    // Signed envelope with an unknown top-level field is refused
+    // even though the MAC over the payload is untouched.
+    let key = signing_test_key(5)
+    let signed = match idx.to_json_signed(key) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert Index.from_json_signed(signed, key) is .Ok(_)
+    let signed_extra = signed.replace("\"signature\"", "\"extra\":1,\"signature\"")
+    assert Index.from_json_signed(signed_extra, key) is .Err(_)
+    // File forms follow the same default/opt-in split.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("legacy.json", std.bytes.of_str(old))?
+        let refused = Index.load("legacy.json")?
+        assert refused is .Err(_)
+        let accepted = Index.load_legacy("legacy.json")?
+        assert accepted is .Ok(_)
+    }
+}
+
+test "negative: scoped cost follows smaller side not other tenant" {
+    // Tenant b floods the prefix neighbourhood: 50 terms, each in
+    // 2000 b documents. Tenant a has one document. Scoped suggest,
+    // prefix search, and df must not scan b's posting lists.
+    let idx = Index.new()
+    let _ = idx.add(doc("a1", "sharedmine", "alpha").with_field("tenant", "a"))
+    let i: u64 = 0
+    loop {
+        if i >= 2000 { break }
+        let body = ""
+        let j: u64 = 0
+        loop {
+            if j >= 50 { break }
+            body.push("shared${j} ")
+            j = j + 1
+        }
+        let _ = idx.add(doc("b${i}", "beta", body).with_field("tenant", "b"))
+        i = i + 1
+    }
+    let scope = field("tenant", "a")
+    assert idx.document_frequency_scoped(scope, "shared0") == 0
+    assert idx.document_frequency_scoped(scope, "sharedmine") == 1
+    let start = std.perf.now_ns()
+    let r: u64 = 0
+    loop {
+        if r >= 50 { break }
+        assert joined(idx.suggest_scoped(scope, "shared", 1)) == "sharedmine"
+        assert idx.search_scoped(scope, query("shared").prefix(true)).total == 1
+        assert idx.search_scoped(scope, query("sharedmine")).total == 1
+        r = r + 1
+    }
+    let ms = (std.perf.now_ns() - start) / 1000000
+    assert ms < 1000
+    // Correctness on both counting branches: scope smaller than the
+    // posting list (above) and scope larger than it (here), with
+    // scores identical to a tenant-only index either way.
+    let mixed = Index.new()
+    let _ = mixed.add(doc("a1", "alpha", "alpha beta").with_field("tenant", "a"))
+    let _ = mixed.add(doc("a2", "beta", "beta gamma").with_field("tenant", "a"))
+    let _ = mixed.add(doc("a3", "gamma", "gamma alpha").with_field("tenant", "a"))
+    let _ = mixed.add(doc("b1", "alpha", "alpha alpha alpha").with_field("tenant", "b"))
+    let alone = Index.new()
+    let _ = alone.add(doc("a1", "alpha", "alpha beta").with_field("tenant", "a"))
+    let _ = alone.add(doc("a2", "beta", "beta gamma").with_field("tenant", "a"))
+    let _ = alone.add(doc("a3", "gamma", "gamma alpha").with_field("tenant", "a"))
+    assert mixed.document_frequency_scoped(scope, "alpha") == 2
+    let scoped = mixed.search_scoped(scope, query("alpha beta"))
+    let solo = alone.search(query("alpha beta"))
+    assert scoped.total == solo.total
+    assert ids(scoped) == ids(solo)
+    assert scoped.hits[0].score == solo.hits[0].score
+    assert scoped.hits[1].score == solo.hits[1].score
+    assert joined(mixed.suggest_scoped(scope, "alp", 10))
+        == joined(alone.suggest("alp", 10))
+}
+
+test "audit suggest scoped compiles and max query terms enforced" {
+    // Regression: suggest_scoped moved its borrowed scope
+    // parameter (moved_read_param), so the library failed
+    // `blood check`; search_scoped_checked skipped the
+    // MAX_QUERY_TERMS distinct-term cap plain search_checked
+    // enforces. Both paths are pinned here.
+    let idx = Index.new()
+    let _ = idx.add(doc("a1", "alpha alpine", "alpha")
+        .with_field("tenant", "a"))
+    let _ = idx.add(doc("b1", "alphabet", "alphabet")
+        .with_field("tenant", "b"))
+    let scope = field("tenant", "a")
+    assert joined(idx.suggest_scoped(scope, "alp", 10))
+        .contains("alpha")
+    assert !joined(idx.suggest_scoped(scope, "alp", 10))
+        .contains("alphabet")
+    // The scope value is still usable after the call.
+    assert idx.search_scoped(scope, query("alpha")).total == 1
+    let big = ""
+    let i: u64 = 0
+    loop {
+        if i >= MAX_QUERY_TERMS + 8 { break }
+        big.push("term${i} ")
+        i = i + 1
+    }
+    assert idx.search_checked(query(big)) is .Err(_)
+    assert idx.search_scoped_checked(scope, query(big)) is .Err(_)
+    // Exactly at the cap is accepted on both checked paths.
+    let exact = ""
+    i = 0
+    loop {
+        if i >= MAX_QUERY_TERMS { break }
+        exact.push("term${i} ")
+        i = i + 1
+    }
+    assert idx.search_checked(query(exact)) is .Ok(_)
+    assert idx.search_scoped_checked(scope, query(exact)) is .Ok(_)
+    // Tokenizer: punctuation, underscores, and non-ASCII
+    // separators split; accents and case fold symmetrically.
+    assert joined(tokenize("full_text café—DÉJÀ 42"))
+        == "full,text,cafe,deja,42"
 }

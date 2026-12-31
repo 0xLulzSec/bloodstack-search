@@ -14,12 +14,42 @@ namespace bloodstack_search
 //
 // Hardening (untrusted documents/queries): every size that drives work
 // is capped by a public MAX_* constant. The infallible `search` clamps
-// to those caps deterministically (fail-closed for invalid filters);
+// to those caps deterministically, except filters: more than
+// MAX_FILTERS fails closed with an empty result, because silently
+// dropping a restrictive filter would broaden the query (an ACL
+// filter appended after attacker-supplied ones must never vanish);
 // `search_checked` rejects over-limit input instead. `search_scoped` /
 // `suggest_scoped` force a caller-supplied tenant/ACL filter that the
 // query itself cannot remove. Persistence v2 carries a BLAKE3 checksum
 // over the canonical payload, `save` writes atomically, and `load`
-// reads with a byte bound; legacy v1 files (no checksum) still load.
+// reads with a byte bound; legacy v1 files (no checksum) load only
+// through the explicit `from_json_legacy` / `load_legacy` opt-in, so
+// stripping the checksum cannot downgrade a default caller.
+// Opt-in signed persistence (to_json_signed/from_json_signed) MACs
+// the payload with HMAC-SHA256 for files crossing a trust boundary,
+// overlapping expansions score once at their highest weight, and
+// edit_distance_bounded caps the quadratic exact edit_distance for
+// untrusted strings.
+//
+// Scoring is candidate-sparse: per-query arrays follow the posting
+// lists a query touches, never the document-slot count, and hit
+// matched-terms are rebuilt for the returned page only. Scoped
+// search scores with scoped BM25 statistics (document count,
+// document frequencies, and average length inside the scope only),
+// maintained incrementally per field value, so another tenant's
+// corpus cannot move a tenant's scores or ranking. Expansion caps
+// are spent by relevance/coverage (prefix by document frequency,
+// fuzzy by df/(1+distance)), not lexicographic position, so a
+// flood of low-frequency terms cannot crowd out a frequent one.
+//
+// The vocabulary also lives in a byte trie (children sorted, each node
+// carrying the largest document frequency in its subtree), so prefix
+// expansion, fuzzy expansion, and suggestions walk only the relevant
+// trie neighborhood — never the whole vocabulary — and retain only
+// their bounded top-k. Removal is incremental: each document records
+// where its postings sit, so removing it swap-removes exactly those
+// postings and prunes dead trie nodes, in time proportional to the
+// document, not the corpus.
 
 pub const TITLE_WEIGHT: u64 = 3
 pub const MAX_EXPANSIONS: u64 = 32
@@ -29,6 +59,7 @@ pub const MAX_QUERY_BYTES: u64 = 4096
 pub const MAX_QUERY_TERMS: u64 = 32
 pub const MAX_FILTERS: u64 = 16
 pub const MAX_FACET_FIELDS: u64 = 16
+pub const MAX_FACET_VALUES: u64 = 1000
 pub const MAX_LIMIT: u64 = 1000
 pub const MAX_FUZZY: u64 = 2
 pub const MAX_SUGGEST_LIMIT: u64 = 100
@@ -41,6 +72,14 @@ pub const MAX_FIELD_VALUE_BYTES: u64 = 16384
 pub const MAX_FIELDS_PER_DOCUMENT: u64 = 64
 pub const MAX_TOKEN_BYTES: u64 = 128
 pub const MAX_INDEX_JSON_BYTES: u64 = 67108864
+// Signed envelope: the v2 payload rides as an escaped JSON string,
+// so allow roughly twice the payload bound plus envelope overhead.
+pub const MAX_SIGNED_INDEX_JSON_BYTES: u64 = 134225920
+pub const MIN_SIGNING_KEY_BYTES: u64 = 32
+// Input bound for edit_distance_bounded: each side at most this
+// many bytes, so its quadratic table is at most ~1M cells however
+// the caller (or an attacker feeding it) sized the strings.
+pub const MAX_EDIT_DISTANCE_INPUT_BYTES: u64 = 1024
 pub const MAX_K1: f64 = 10.0
 
 @derive(std.Json)
@@ -74,8 +113,9 @@ pub fn Document.with_field(move d: Document, name: str, value: str) -> Document 
 
 pub fn Document.field_values(d: Document, name: str) -> Vec<str> {
     let out = Vec.new<str>()
+    let want = fold_case(name)
     for f in d.fields {
-        if lower_ascii(f.name) == lower_ascii(name) { out.push(f.value.clone()) }
+        if fold_case(f.name) == want { out.push(f.value.clone()) }
     }
     out
 }
@@ -110,7 +150,7 @@ pub struct Query {
     // Values above MAX_FUZZY are clamped by the builder and by search.
     pub fuzzy: u64
     // Every filter must match (AND). Field names and values compare
-    // case-insensitively for ASCII letters.
+    // case-folded (fold_case): accents must match, case may differ.
     pub filters: Vec<Field>
     pub facet_fields: Vec<str>
     // True requires every query term to match; false ranks documents
@@ -143,8 +183,18 @@ pub fn Query.fuzzy(move q: Query, max_edits: u64) -> Query {
 }
 pub fn Query.require_all(move q: Query, on: bool) -> Query { q.require_all = on; q }
 
+// Filters past MAX_FILTERS are never silently dropped: the first
+// overflow appends one deliberately invalid marker filter, so the
+// query is over the cap and every search form fails closed (empty
+// result, or an error from the checked forms) instead of running
+// without a restrictive filter the caller believed was applied.
+// Further calls are no-ops; the marker stays until removed.
 pub fn Query.filter(move q: Query, name: str, value: str) -> Query {
-    if q.filters.len() < MAX_FILTERS { q.filters.push(field(name, value)) }
+    if q.filters.len() < MAX_FILTERS {
+        q.filters.push(field(name, value))
+    } else if q.filters.len() == MAX_FILTERS {
+        q.filters.push(field("", ""))
+    }
     q
 }
 
@@ -159,27 +209,79 @@ fn has_control(s: str, allow_tab: bool) -> bool {
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
-        let b = s.byte(i)
-        if (b < 32 && !(allow_tab && b == 9)) || b == 127 { return true }
-        i = i + 1
+        let decoded = decode_cp(s, i)
+        let cp = decoded.0
+        i = i + decoded.1
+        if (cp < 32 && !(allow_tab && cp == 9)) || (cp >= 127 && cp <= 159)
+            || cp == 8232 || cp == 8233 { return true }
     }
     false
 }
 
+// Invisible format characters (bidi controls, zero-width, tags,
+// variation selectors, fillers): rejected in ids and field names,
+// where they would create visually identical duplicates that
+// compare unequal. Field values and document text may carry them
+// (emoji ZWJ sequences are legitimate there); tokenization drops
+// them and field comparison stays exact, so they fail closed.
+fn is_format_cp(cp: u64) -> bool {
+    cp == 173 || (cp >= 1536 && cp <= 1541) || cp == 1564 || cp == 1757
+        || cp == 1807 || cp == 2192 || cp == 2193 || cp == 2274
+        || (cp >= 4447 && cp <= 4448) || (cp >= 6155 && cp <= 6159)
+        || (cp >= 8203 && cp <= 8207) || (cp >= 8234 && cp <= 8238)
+        || (cp >= 8288 && cp <= 8292) || (cp >= 8294 && cp <= 8303)
+        || cp == 12644 || cp == 65279 || cp == 65440
+        || (cp >= 65529 && cp <= 65531) || cp == 69821 || cp == 69837
+        || (cp >= 78896 && cp <= 78911) || (cp >= 113824 && cp <= 113827)
+        || (cp >= 119155 && cp <= 119162)
+        || (cp >= 65024 && cp <= 65039) || cp == 917505
+        || (cp >= 917536 && cp <= 917631) || (cp >= 917760 && cp <= 917999)
+}
+
+fn has_format(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let decoded = decode_cp(s, i)
+        if is_format_cp(decoded.0) { return true }
+        i = i + decoded.1
+    }
+    false
+}
+
+// U+FFFD in an identifier (document id, field name) is rejected:
+// it is what a mangled encoding (e.g. a lone surrogate in crafted
+// JSON) decodes to, so accepting it would silently rename the
+// identifier and let distinct crafted ids collide. Field values
+// and document text may carry it; they are data, not identifiers.
+fn has_replacement(s: str) -> bool { s.contains("\u{fffd}") }
+
 fn valid_field(f: Field) -> bool {
-    !f.name.is_empty() && f.name.trim() == f.name && f.name.len() <= MAX_FIELD_NAME_BYTES
-        && !has_control(f.name, false)
-        && !f.value.trim().is_empty() && f.value.len() <= MAX_FIELD_VALUE_BYTES
+    // Length first: trim/control scans must never run over an
+    // unbounded directly-mutated string. Values, like ids and
+    // names, may not carry leading/trailing whitespace: "a " as a
+    // tenant value would be a distinct tenant from "a" that every
+    // trimming provisioning path believes is the same one.
+    !f.name.is_empty() && f.name.len() <= MAX_FIELD_NAME_BYTES
+        && f.name.trim() == f.name
+        && !has_control(f.name, false) && !has_format(f.name)
+        && !has_replacement(f.name)
+        && !f.value.is_empty() && f.value.len() <= MAX_FIELD_VALUE_BYTES
+        && f.value.trim() == f.value
         && !has_control(f.value, true)
 }
 
 // Full document validation, run before any index mutation so a rejected
 // add/replace/add_all leaves the index exactly as it was.
 pub fn validate_document(d: Document) -> Result<bool, str> {
-    if d.id.trim().is_empty() { return .Err("document id is empty") }
-    if d.id.trim() != d.id { return .Err("document id has leading/trailing whitespace") }
+    if d.id.is_empty() { return .Err("document id is empty") }
     if d.id.len() > MAX_ID_BYTES { return .Err("document id is too long") }
-    if has_control(d.id, false) { return .Err("document id contains control characters") }
+    if d.id.trim().is_empty() || d.id.trim() != d.id {
+        return .Err("document id has leading/trailing whitespace")
+    }
+    if has_control(d.id, false) || has_format(d.id) || has_replacement(d.id) {
+        return .Err("document id contains control or format characters")
+    }
     if d.title.len() > MAX_TITLE_BYTES { return .Err("document title is too long") }
     if d.fields.len() > MAX_FIELDS_PER_DOCUMENT { return .Err("document has too many fields") }
     let total = d.id.len() + d.title.len() + d.body.len()
@@ -213,95 +315,699 @@ fn is_token_byte(b: u8) -> bool {
     (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
 }
 
-// Latin-1 supplement letters (UTF-8 lead 0xC3) fold to their ASCII base,
-// so composed "café", decomposed "cafe + U+0301", and "cafe" are one
-// term. Returns 0 for the two non-letters (× ÷), which then separate.
-fn latin1_base(second: u8) -> u8 {
-    if second >= 128 && second <= 133 { return 97 }
-    if second == 134 { return 97 }
-    if second == 135 { return 99 }
-    if second >= 136 && second <= 139 { return 101 }
-    if second >= 140 && second <= 143 { return 105 }
-    if second == 144 { return 100 }
-    if second == 145 { return 110 }
-    if second >= 146 && second <= 150 { return 111 }
-    if second == 152 { return 111 }
-    if second >= 153 && second <= 156 { return 117 }
-    if second == 157 { return 121 }
-    if second == 158 { return 116 }
-    if second == 159 { return 115 }
-    if second >= 160 && second <= 165 { return 97 }
-    if second == 166 { return 97 }
-    if second == 167 { return 99 }
-    if second >= 168 && second <= 171 { return 101 }
-    if second >= 172 && second <= 175 { return 105 }
-    if second == 176 { return 100 }
-    if second == 177 { return 110 }
-    if second >= 178 && second <= 182 { return 111 }
-    if second == 184 { return 111 }
-    if second >= 185 && second <= 188 { return 117 }
-    if second == 189 { return 121 }
-    if second == 190 { return 116 }
-    if second == 191 { return 121 }
+// Decode the UTF-8 codepoint at byte offset `i`: (codepoint, bytes).
+// Blood strings are valid UTF-8, so this never has to resynchronize;
+// a truncated tail reports length 1 and the caller stops there.
+fn decode_cp(text: str, i: u64) -> (u64, u64) {
+    let b = text.byte(i).to_u64()
+    if b < 128 { return (b, 1) }
+    if b >= 240 && i + 3 < text.len() {
+        return ((b % 8) * 262144 + (text.byte(i + 1).to_u64() % 64) * 4096
+            + (text.byte(i + 2).to_u64() % 64) * 64 + (text.byte(i + 3).to_u64() % 64), 4)
+    }
+    if b >= 224 && i + 2 < text.len() {
+        return ((b % 16) * 4096 + (text.byte(i + 1).to_u64() % 64) * 64
+            + (text.byte(i + 2).to_u64() % 64), 3)
+    }
+    if b >= 192 && i + 1 < text.len() {
+        return ((b % 32) * 64 + (text.byte(i + 1).to_u64() % 64), 2)
+    }
+    (b, 1)
+}
+
+fn encode_cp(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + cp / 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        buf.push_byte((224 + cp / 4096).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else {
+        buf.push_byte((240 + cp / 262144).to_u8())
+        buf.push_byte((128 + (cp / 4096) % 64).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+fn cp_bytes(cp: u64) -> u64 {
+    if cp < 128 { return 1 }
+    if cp < 2048 { return 2 }
+    if cp < 65536 { return 3 }
+    4
+}
+
+// Bounded Unicode case folding: the folded form of one codepoint as
+// up to three codepoints (trailing zeroes are padding). This is not
+// the full Unicode CaseFolding table — it covers ASCII, Latin-1,
+// Latin Extended-A, Greek, Cyrillic (basic block), Armenian,
+// fullwidth forms, and the common specials (ß/ẞ to ss, İ to i plus
+// combining dot, final sigma to sigma, long s, ligatures, Kelvin,
+// Angstrom, Ohm, micro sign). Scripts outside that set fold to
+// themselves, byte for byte, in documents and queries alike, so
+// matching stays exact and symmetric there rather than approximate.
+fn fold_cp(cp: u64) -> (u64, u64, u64) {
+    if cp >= 65 && cp <= 90 { return (cp + 32, 0, 0) }
+    if cp >= 192 && cp <= 222 && cp != 215 { return (cp + 32, 0, 0) }
+    if cp == 223 || cp == 7838 { return (115, 115, 0) }
+    if cp == 181 { return (956, 0, 0) }
+    if cp >= 256 && cp <= 311 && cp % 2 == 0 && cp != 304 { return (cp + 1, 0, 0) }
+    if cp == 304 { return (105, 775, 0) }
+    if cp >= 313 && cp <= 328 && cp % 2 == 1 { return (cp + 1, 0, 0) }
+    if cp >= 330 && cp <= 374 && cp % 2 == 0 { return (cp + 1, 0, 0) }
+    if cp == 376 { return (255, 0, 0) }
+    if cp >= 377 && cp <= 381 && cp % 2 == 1 { return (cp + 1, 0, 0) }
+    if cp == 383 { return (115, 0, 0) }
+    if cp == 902 { return (940, 0, 0) }
+    if cp >= 904 && cp <= 906 { return (cp + 37, 0, 0) }
+    if cp == 908 { return (972, 0, 0) }
+    if cp >= 910 && cp <= 911 { return (cp + 63, 0, 0) }
+    if cp >= 913 && cp <= 929 { return (cp + 32, 0, 0) }
+    if cp >= 931 && cp <= 939 { return (cp + 32, 0, 0) }
+    if cp == 962 { return (963, 0, 0) }
+    if cp >= 1024 && cp <= 1039 { return (cp + 80, 0, 0) }
+    if cp >= 1040 && cp <= 1071 { return (cp + 32, 0, 0) }
+    if cp >= 1120 && cp <= 1153 && cp % 2 == 0 { return (cp + 1, 0, 0) }
+    if cp >= 1329 && cp <= 1366 { return (cp + 48, 0, 0) }
+    if cp == 8490 { return (107, 0, 0) }
+    if cp == 8491 { return (229, 0, 0) }
+    if cp == 8486 { return (969, 0, 0) }
+    if cp >= 65313 && cp <= 65338 { return (cp - 65313 + 97, 0, 0) }
+    if cp >= 65345 && cp <= 65370 { return (cp - 65345 + 97, 0, 0) }
+    if cp >= 65296 && cp <= 65305 { return (cp - 65296 + 48, 0, 0) }
+    if cp == 64256 { return (102, 102, 0) }
+    if cp == 64257 { return (102, 105, 0) }
+    if cp == 64258 { return (102, 108, 0) }
+    if cp == 64259 { return (102, 102, 105) }
+    if cp == 64260 { return (102, 102, 108) }
+    if cp == 64261 || cp == 64262 { return (115, 116, 0) }
+    if cp == 306 || cp == 307 { return (105, 106, 0) }
+    if cp == 338 || cp == 339 { return (111, 101, 0) }
+    // Latin Extended-B patterned pairs and specials (Ɔ to ɔ, Ǆ to ǆ).
+    if cp == 390 { return (596, 0, 0) }
+    if cp == 398 { return (477, 0, 0) }
+    if cp == 399 { return (601, 0, 0) }
+    if cp == 403 { return (608, 0, 0) }
+    if cp == 404 { return (611, 0, 0) }
+    if cp == 406 { return (617, 0, 0) }
+    if cp == 407 { return (616, 0, 0) }
+    if cp == 408 { return (623, 0, 0) }
+    if cp == 412 { return (640, 0, 0) }
+    if cp == 413 { return (626, 0, 0) }
+    if cp == 415 { return (629, 0, 0) }
+    if cp == 416 { return (417, 0, 0) }
+    if cp == 418 { return (419, 0, 0) }
+    if cp == 420 { return (421, 0, 0) }
+    if cp == 422 { return (640, 0, 0) }
+    if cp == 423 { return (424, 0, 0) }
+    if cp == 425 { return (643, 0, 0) }
+    if cp == 428 { return (429, 0, 0) }
+    if cp == 430 { return (648, 0, 0) }
+    if cp == 431 { return (432, 0, 0) }
+    if cp == 433 { return (650, 0, 0) }
+    if cp == 434 { return (651, 0, 0) }
+    if cp == 435 { return (436, 0, 0) }
+    if cp == 437 { return (658, 0, 0) }
+    if cp == 438 { return (439, 0, 0) }
+    if cp == 440 { return (441, 0, 0) }
+    if cp == 444 { return (445, 0, 0) }
+    if cp == 452 || cp == 453 { return (454, 0, 0) }
+    if cp == 455 || cp == 456 { return (457, 0, 0) }
+    if cp == 458 || cp == 459 { return (460, 0, 0) }
+    if cp >= 461 && cp <= 476 && cp % 2 == 1 { return (cp + 1, 0, 0) }
+    if cp >= 478 && cp <= 494 && cp % 2 == 0 { return (cp + 1, 0, 0) }
+    if cp == 497 || cp == 498 { return (499, 0, 0) }
+    if cp == 500 { return (501, 0, 0) }
+    if cp == 502 { return (405, 0, 0) }
+    if cp == 503 { return (447, 0, 0) }
+    if cp == 504 { return (505, 0, 0) }
+    if cp == 506 { return (507, 0, 0) }
+    if cp == 508 { return (509, 0, 0) }
+    if cp == 510 { return (511, 0, 0) }
+    if cp >= 512 && cp <= 542 && cp % 2 == 0 { return (cp + 1, 0, 0) }
+    if cp == 544 { return (414, 0, 0) }
+    if cp == 546 { return (547, 0, 0) }
+    if cp == 548 { return (549, 0, 0) }
+    if cp == 550 { return (551, 0, 0) }
+    if cp == 552 { return (553, 0, 0) }
+    if cp == 554 { return (555, 0, 0) }
+    if cp == 556 { return (557, 0, 0) }
+    if cp == 558 { return (559, 0, 0) }
+    if cp == 560 { return (561, 0, 0) }
+    if cp == 562 { return (563, 0, 0) }
+    if cp == 570 { return (11365, 0, 0) }
+    if cp == 571 { return (572, 0, 0) }
+    if cp == 573 { return (410, 0, 0) }
+    if cp == 574 { return (11366, 0, 0) }
+    if cp == 577 { return (578, 0, 0) }
+    if cp == 579 { return (384, 0, 0) }
+    if cp == 580 { return (649, 0, 0) }
+    if cp == 581 { return (652, 0, 0) }
+    if cp == 582 { return (583, 0, 0) }
+    if cp == 584 { return (585, 0, 0) }
+    if cp == 586 { return (587, 0, 0) }
+    if cp == 588 { return (589, 0, 0) }
+    if cp == 590 { return (591, 0, 0) }
+    // Greek archaic/symbol variants and Greek Extended.
+    if cp == 880 || cp == 882 || cp == 886 { return (cp + 1, 0, 0) }
+    if cp == 895 { return (1011, 0, 0) }
+    if cp == 975 { return (983, 0, 0) }
+    if cp == 976 { return (946, 0, 0) }
+    if cp == 977 { return (952, 0, 0) }
+    if cp == 981 { return (966, 0, 0) }
+    if cp == 982 { return (960, 0, 0) }
+    if cp == 1008 { return (954, 0, 0) }
+    if cp == 1009 { return (961, 0, 0) }
+    if cp == 1012 { return (952, 0, 0) }
+    if cp == 1013 { return (949, 0, 0) }
+    if (cp >= 7944 && cp <= 7951) || (cp >= 7960 && cp <= 7965)
+        || (cp >= 7976 && cp <= 7983) || (cp >= 8008 && cp <= 8015)
+        || (cp >= 8024 && cp <= 8029) || cp == 8057 || cp == 8059
+        || cp == 8061 || cp == 8063 || (cp >= 8072 && cp <= 8079)
+        || (cp >= 8120 && cp <= 8121) || (cp >= 8152 && cp <= 8153)
+        || (cp >= 8168 && cp <= 8169) { return (cp - 8, 0, 0) }
+    if cp >= 8079 + 1 && cp <= 8087 { return (cp - 8, 0, 0) }
+    if cp >= 8096 && cp <= 8103 { return (cp - 8, 0, 0) }
+    if cp >= 8122 && cp <= 8123 { return (cp - 74, 0, 0) }
+    if cp >= 8136 && cp <= 8139 { return (cp - 86, 0, 0) }
+    if cp >= 8154 && cp <= 8155 { return (cp - 100, 0, 0) }
+    if cp >= 8170 && cp <= 8171 { return (cp - 112, 0, 0) }
+    if cp == 8172 { return (8165, 0, 0) }
+    if cp >= 8184 && cp <= 8185 { return (cp - 128, 0, 0) }
+    if cp >= 8186 && cp <= 8187 { return (cp - 126, 0, 0) }
+    if cp == 8124 { return (8115, 0, 0) }
+    if cp == 8140 { return (8131, 0, 0) }
+    if cp == 8188 { return (8179, 0, 0) }
+    // Cyrillic supplement/extended patterned pairs (Ґ to ґ).
+    if cp >= 1120 && cp <= 1214 && cp % 2 == 0 { return (cp + 1, 0, 0) }
+    if cp == 1216 { return (1231, 0, 0) }
+    if cp >= 1217 && cp <= 1277 && cp % 2 == 1 { return (cp + 1, 0, 0) }
+    if cp >= 1278 && cp <= 1326 && cp % 2 == 0 { return (cp + 1, 0, 0) }
+    if cp == 7296 { return (1074, 0, 0) }
+    if cp == 7297 { return (1076, 0, 0) }
+    if cp == 7298 { return (1086, 0, 0) }
+    if cp == 7299 { return (1089, 0, 0) }
+    if cp == 7300 { return (1090, 0, 0) }
+    if cp == 7301 { return (1090, 0, 0) }
+    if cp == 7302 { return (1098, 0, 0) }
+    if cp == 7303 { return (1123, 0, 0) }
+    if cp == 7304 { return (42571, 0, 0) }
+    // Latin Extended Additional patterned pairs, including the
+    // Vietnamese block (Ạ to ạ, Ỹ to ỹ) and the final Ỻ/Ỽ/Ỿ pairs.
+    if cp >= 7680 && cp <= 7934 && cp % 2 == 0 { return (cp + 1, 0, 0) }
+    // Georgian Asomtavruli/Mtavruli to Mkhit' Qaṭali; Cherokee
+    // small letters to the (case-fold canonical) capitals.
+    if cp >= 4256 && cp <= 4293 { return (cp + 48, 0, 0) }
+    if cp == 4295 { return (4343, 0, 0) }
+    if cp == 4301 { return (4349, 0, 0) }
+    if cp >= 7312 && cp <= 7354 { return (cp - 3008, 0, 0) }
+    if cp >= 7357 && cp <= 7359 { return (cp - 3008, 0, 0) }
+    if cp >= 43888 && cp <= 43967 { return (cp - 38864, 0, 0) }
+    // Letterlike symbols that stand for letters (ℂ, ℋ, ℬ, ℓ).
+    if cp == 8450 { return (99, 0, 0) }
+    if cp == 8455 { return (101, 0, 0) }
+    if cp == 8458 { return (103, 0, 0) }
+    if cp == 8459 || cp == 8461 { return (104, 0, 0) }
+    if cp == 8462 { return (104, 0, 0) }
+    if cp == 8464 { return (105, 0, 0) }
+    if cp == 8466 || cp == 8467 { return (108, 0, 0) }
+    if cp == 8469 { return (110, 0, 0) }
+    if cp == 8473 || cp == 8472 { return (112, 0, 0) }
+    if cp == 8474 { return (113, 0, 0) }
+    if cp == 8475 { return (114, 0, 0) }
+    if cp == 8484 { return (122, 0, 0) }
+    if cp == 8492 { return (98, 0, 0) }
+    if cp == 8495 || cp == 8496 { return (101, 0, 0) }
+    if cp == 8497 { return (102, 0, 0) }
+    if cp == 8499 { return (109, 0, 0) }
+    if cp == 8500 { return (111, 0, 0) }
+    // Mathematical alphanumeric styles (𝐬𝐞𝐚𝐫𝐜𝐡, 𝔰, 𝑠, digits):
+    // thirteen 52-letter blocks, then styled digit blocks.
+    if cp >= 119808 && cp <= 120483 {
+        let offset = (cp - 119808) % 52
+        if offset < 26 { return (97 + offset, 0, 0) }
+        return (97 + offset - 26, 0, 0)
+    }
+    if cp >= 120782 && cp <= 120831 {
+        return (48 + (cp - 120782) % 10, 0, 0)
+    }
+    (cp, 0, 0)
+}
+
+// Case-fold a whole string with fold_cp. Accents and format
+// characters are preserved (CAFÉ folds to café, not cafe; a
+// zero-width character stays), so this is the comparison form for
+// exact field names/values — filters, facets, and scope — where
+// only case may differ. Tokenization additionally folds accents.
+// Compose a base codepoint with a following combining mark where
+// the composed form is in the fold table's scripts (Latin-1 and
+// Latin Extended-A letters, Greek tonos/dialytika, Hangul jamo),
+// so composed and decomposed spellings compare equal as field
+// names/values. Returns 0 when there is no composed form here;
+// the mark is then kept, preserving distinctions fold_case does
+// not claim to normalize. Input base is already case-folded.
+fn compose_cp(base: u64, mark: u64) -> u64 {
+    if base >= 4352 && base <= 4370 && mark >= 4449 && mark <= 4469 {
+        return 44032 + ((base - 4352) * 21 + (mark - 4449)) * 28
+    }
+    if base >= 44032 && base <= 55203 && (base - 44032) % 28 == 0
+        && mark >= 4520 && mark <= 4546 {
+        return base + (mark - 4520 + 1)
+    }
+    if mark == 768 {
+        if base == 97 { return 224 }
+        if base == 101 { return 232 }
+        if base == 105 { return 236 }
+        if base == 111 { return 242 }
+        if base == 117 { return 249 }
+    }
+    if mark == 769 {
+        if base == 97 { return 225 }
+        if base == 99 { return 263 }
+        if base == 101 { return 233 }
+        if base == 103 { return 501 }
+        if base == 105 { return 237 }
+        if base == 108 { return 314 }
+        if base == 110 { return 324 }
+        if base == 111 { return 243 }
+        if base == 114 { return 341 }
+        if base == 115 { return 347 }
+        if base == 117 { return 250 }
+        if base == 121 { return 253 }
+        if base == 122 { return 378 }
+        if base == 945 { return 940 }
+        if base == 949 { return 941 }
+        if base == 951 { return 942 }
+        if base == 953 { return 943 }
+        if base == 959 { return 972 }
+        if base == 965 { return 973 }
+        if base == 969 { return 974 }
+    }
+    if mark == 770 {
+        if base == 97 { return 226 }
+        if base == 99 { return 265 }
+        if base == 101 { return 234 }
+        if base == 103 { return 285 }
+        if base == 104 { return 293 }
+        if base == 105 { return 238 }
+        if base == 106 { return 309 }
+        if base == 111 { return 244 }
+        if base == 115 { return 349 }
+        if base == 117 { return 251 }
+        if base == 121 { return 375 }
+    }
+    if mark == 771 {
+        if base == 97 { return 227 }
+        if base == 101 { return 7869 }
+        if base == 105 { return 297 }
+        if base == 110 { return 241 }
+        if base == 111 { return 245 }
+        if base == 117 { return 361 }
+        if base == 121 { return 7929 }
+    }
+    if mark == 772 {
+        if base == 97 { return 257 }
+        if base == 101 { return 275 }
+        if base == 105 { return 299 }
+        if base == 111 { return 333 }
+        if base == 117 { return 363 }
+        if base == 121 { return 563 }
+    }
+    if mark == 774 {
+        if base == 97 { return 259 }
+        if base == 101 { return 276 }
+        if base == 103 { return 286 }
+        if base == 105 { return 301 }
+        if base == 111 { return 335 }
+        if base == 117 { return 365 }
+    }
+    if mark == 775 {
+        if base == 99 { return 267 }
+        if base == 101 { return 279 }
+        if base == 103 { return 289 }
+        if base == 122 { return 380 }
+    }
+    if mark == 776 {
+        if base == 97 { return 228 }
+        if base == 101 { return 235 }
+        if base == 105 { return 239 }
+        if base == 111 { return 246 }
+        if base == 117 { return 252 }
+        if base == 121 { return 255 }
+        if base == 953 { return 970 }
+        if base == 965 { return 971 }
+    }
+    if mark == 778 {
+        if base == 97 { return 229 }
+        if base == 117 { return 367 }
+    }
+    if mark == 779 {
+        if base == 111 { return 337 }
+        if base == 117 { return 369 }
+    }
+    if mark == 780 {
+        if base == 97 { return 461 }
+        if base == 99 { return 269 }
+        if base == 100 { return 271 }
+        if base == 101 { return 282 }
+        if base == 103 { return 487 }
+        if base == 105 { return 464 }
+        if base == 108 { return 318 }
+        if base == 110 { return 328 }
+        if base == 111 { return 466 }
+        if base == 114 { return 345 }
+        if base == 115 { return 353 }
+        if base == 116 { return 357 }
+        if base == 117 { return 468 }
+        if base == 122 { return 382 }
+    }
+    if mark == 807 {
+        if base == 99 { return 231 }
+        if base == 103 { return 291 }
+        if base == 107 { return 311 }
+        if base == 108 { return 316 }
+        if base == 110 { return 326 }
+        if base == 114 { return 343 }
+        if base == 115 { return 351 }
+        if base == 116 { return 355 }
+    }
+    if mark == 808 {
+        if base == 97 { return 261 }
+        if base == 101 { return 281 }
+        if base == 105 { return 303 }
+        if base == 111 { return 491 }
+        if base == 117 { return 371 }
+    }
+    if mark == 821 {
+        if base == 100 { return 273 }
+        if base == 104 { return 295 }
+        if base == 108 { return 322 }
+        if base == 116 { return 359 }
+    }
+    if mark == 803 {
+        if base == 97 { return 7841 }
+        if base == 98 { return 7687 }
+        if base == 100 { return 7693 }
+        if base == 101 { return 7865 }
+        if base == 104 { return 7717 }
+        if base == 105 { return 7883 }
+        if base == 107 { return 7731 }
+        if base == 108 { return 7735 }
+        if base == 109 { return 7747 }
+        if base == 110 { return 7751 }
+        if base == 111 { return 7885 }
+        if base == 114 { return 7771 }
+        if base == 115 { return 7779 }
+        if base == 116 { return 7789 }
+        if base == 117 { return 7909 }
+        if base == 118 { return 7807 }
+        if base == 119 { return 7817 }
+        if base == 121 { return 7925 }
+        if base == 122 { return 7827 }
+        // Second mark on an already-composed vowel (â + dot below).
+        if base == 226 { return 7853 }
+        if base == 259 { return 7863 }
+        if base == 234 { return 7879 }
+        if base == 244 { return 7897 }
+        if base == 417 { return 7907 }
+        if base == 432 { return 7921 }
+    }
+    if mark == 777 {
+        if base == 97 { return 7843 }
+        if base == 101 { return 7867 }
+        if base == 105 { return 7881 }
+        if base == 111 { return 7887 }
+        if base == 117 { return 7911 }
+        if base == 121 { return 7927 }
+    }
+    if mark == 795 {
+        if base == 111 { return 417 }
+        if base == 117 { return 432 }
+        // Canonical order puts dot below (ccc 220) before horn.
+        if base == 7885 { return 7907 }
+        if base == 7909 { return 7921 }
+    }
+    // Tone marks on circumflex/breve/horn vowels (ế, ấ, ắ, ố, ớ,
+    // ứ and their grave/hook/tilde forms), plus dot-below vowels
+    // taking a circumflex/breve in canonical mark order (ậ, ặ).
+    if mark == 769 || mark == 768 || mark == 777 || mark == 771 {
+        let step: u64 = if mark == 769 { 0 } else if mark == 768 { 2 }
+            else if mark == 777 { 4 } else { 6 }
+        if base == 226 { return 7845 + step }
+        if base == 259 { return 7855 + step }
+        if base == 234 { return 7871 + step }
+        if base == 244 { return 7889 + step }
+        if base == 417 { return 7899 + step }
+        if base == 432 { return 7913 + step }
+    }
+    if mark == 770 {
+        if base == 7841 { return 7853 }
+        if base == 7865 { return 7879 }
+        if base == 7885 { return 7897 }
+    }
+    if mark == 774 && base == 7841 { return 7863 }
+    if mark == 769 {
+        if base == 970 { return 912 }
+        if base == 971 { return 944 }
+    }
+    if mark == 824 && base == 111 { return 248 }
+    if mark == 837 {
+        if base == 945 { return 8115 }
+        if base == 951 { return 8131 }
+        if base == 969 { return 8179 }
+    }
     0
 }
 
-fn utf8_len(lead: u8) -> u64 {
-    if lead >= 240 { return 4 }
-    if lead >= 224 { return 3 }
-    2
+pub fn fold_case(s: str) -> str {
+    let cps = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let decoded = decode_cp(s, i)
+        let folded = fold_cp(decoded.0)
+        let parts: Vec<u64> = [folded.0, folded.1, folded.2]
+        for part in parts {
+            if part == 0 { continue }
+            let composed: u64 = 0
+            if !cps.is_empty() { composed = compose_cp(cps[cps.len() - 1], part) }
+            if composed != 0 {
+                cps[cps.len() - 1] = composed
+            } else {
+                cps.push(part)
+            }
+        }
+        i = i + decoded.1
+    }
+    let buf = std.bytes.Bytes.new()
+    for cp in cps { encode_cp(mut buf, cp) }
+    buf.to_str() ?? s.clone()
 }
 
-// Lowercase (ASCII + Latin-1 base folding) and split on anything that
-// is not a letter or digit. Other non-ASCII sequences stay in tokens
-// byte for byte. Zero-width characters (U+200B/C/D, U+FEFF) and
-// combining diacritics (U+0300..U+036F) are dropped inside tokens, so
-// they cannot split or disguise a term. Tokens are truncated at
-// MAX_TOKEN_BYTES output bytes (whole UTF-8 sequences only), bounding
-// vocabulary entry size; documents and queries truncate identically.
-// No stemming is applied.
+// Format and combining characters dropped inside tokens, so they
+// cannot split or disguise a term: combining diacritics, soft
+// hyphen, Arabic letter mark, Mongolian vowel separator, zero-width
+// and bidi controls, word joiner and invisible operators, variation
+// selectors, and the byte-order mark.
+fn is_dropped_cp(cp: u64) -> bool {
+    // Combining diacritics of the folded scripts plus the vowel
+    // points / cantillation marks whose omission is the usual
+    // search normalization (Hebrew, Arabic, Syriac, Thaana, NKo,
+    // Samaritan, Mandaic), enclosing marks, and every format
+    // character (is_format_cp). Marks that carry vowels in Indic,
+    // Thai, Tibetan, Myanmar, Khmer, and similar scripts are not
+    // dropped: there they are letters, not disguises.
+    (cp >= 768 && cp <= 879) || (cp >= 1155 && cp <= 1161)
+        || (cp >= 1425 && cp <= 1469) || cp == 1471
+        || (cp >= 1473 && cp <= 1474) || (cp >= 1476 && cp <= 1479)
+        || (cp >= 1552 && cp <= 1562) || (cp >= 1611 && cp <= 1631)
+        || cp == 1648 || (cp >= 1750 && cp <= 1756)
+        || (cp >= 1759 && cp <= 1764) || (cp >= 1767 && cp <= 1768)
+        || (cp >= 1770 && cp <= 1773) || cp == 1809
+        || (cp >= 1840 && cp <= 1866) || (cp >= 1958 && cp <= 1968)
+        || (cp >= 2027 && cp <= 2035) || (cp >= 2070 && cp <= 2073)
+        || (cp >= 2075 && cp <= 2083) || (cp >= 2085 && cp <= 2087)
+        || (cp >= 2089 && cp <= 2093) || (cp >= 2137 && cp <= 2139)
+        || (cp >= 6832 && cp <= 6862) || (cp >= 7616 && cp <= 7679)
+        || (cp >= 8400 && cp <= 8447) || (cp >= 12441 && cp <= 12442)
+        || (cp >= 65056 && cp <= 65071)
+        || is_format_cp(cp)
+}
+
+// Non-ASCII punctuation, spaces, symbols, and emoji separate tokens
+// instead of gluing words together (hello—world is two terms, as is
+// text around CJK or Arabic punctuation). Letters, marks, and
+// digits of scripts outside the fold table stay in tokens whole.
+fn is_separator_cp(cp: u64) -> bool {
+    cp == 160 || (cp >= 161 && cp <= 191 && cp != 170 && cp != 181 && cp != 186)
+        || cp == 215 || cp == 247 || cp == 5760
+        || (cp >= 8192 && cp <= 8202) || (cp >= 8208 && cp <= 8231)
+        || (cp >= 8239 && cp <= 8259) || (cp >= 8261 && cp <= 8286)
+        || (cp >= 8352 && cp <= 8399) || (cp >= 8448 && cp <= 8527 && cp != 8490 && cp != 8491)
+        || (cp >= 8592 && cp <= 10239) || (cp >= 10496 && cp <= 11263) || (cp >= 11776 && cp <= 11903)
+        || (cp >= 12288 && cp <= 12351) || (cp >= 65072 && cp <= 65103)
+        || (cp >= 65281 && cp <= 65295) || (cp >= 65306 && cp <= 65312)
+        || (cp >= 65339 && cp <= 65344) || (cp >= 65371 && cp <= 65381)
+        || (cp >= 8304 && cp <= 8351) || (cp >= 8528 && cp <= 8591)
+        || (cp >= 10240 && cp <= 10495) || (cp >= 11904 && cp <= 12287)
+        || (cp >= 12800 && cp <= 13311) || (cp >= 65104 && cp <= 65135)
+        || (cp >= 65520 && cp <= 65533)
+        || (cp >= 126976 && cp <= 129791)
+}
+
+// Latin-1 letters fold to their ASCII base in tokens, so composed
+// "café", decomposed "cafe + U+0301", and "cafe" are one term.
+// Returns 0 for non-letters. Input is already case-folded.
+fn latin1_base_cp(cp: u64) -> u64 {
+    if cp >= 224 && cp <= 229 { return 97 }
+    if cp == 230 { return 97 }
+    if cp == 231 { return 99 }
+    if cp >= 232 && cp <= 235 { return 101 }
+    if cp >= 236 && cp <= 239 { return 105 }
+    if cp == 240 { return 100 }
+    if cp == 241 { return 110 }
+    if cp >= 242 && cp <= 246 { return 111 }
+    if cp == 248 { return 111 }
+    if cp >= 249 && cp <= 252 { return 117 }
+    if cp == 253 || cp == 255 { return 121 }
+    if cp == 254 { return 116 }
+    0
+}
+
+// Token form of one folded codepoint: Latin-1, Latin Extended-A,
+// and Latin Extended Additional letters lose their accent to the
+// ASCII base (café, Łódź, ḍ, and tiếng tokenize as cafe, lodz, d,
+// tieng), as do Greek tonos letters; everything else is itself.
+fn token_cp(cp: u64) -> u64 {
+    let base = latin1_base_cp(cp)
+    if base != 0 { return base }
+    if cp >= 256 && cp <= 261 { return 97 }
+    if cp >= 262 && cp <= 269 { return 99 }
+    if cp >= 270 && cp <= 273 { return 100 }
+    if cp >= 274 && cp <= 283 { return 101 }
+    if cp >= 284 && cp <= 291 { return 103 }
+    if cp >= 292 && cp <= 295 { return 104 }
+    if cp >= 296 && cp <= 307 { return 105 }
+    if cp >= 308 && cp <= 309 { return 106 }
+    if cp >= 310 && cp <= 312 { return 107 }
+    if cp >= 313 && cp <= 322 { return 108 }
+    if cp >= 323 && cp <= 331 { return 110 }
+    if cp >= 332 && cp <= 339 { return 111 }
+    if cp >= 340 && cp <= 345 { return 114 }
+    if cp >= 346 && cp <= 353 { return 115 }
+    if cp >= 354 && cp <= 359 { return 116 }
+    if cp >= 360 && cp <= 371 { return 117 }
+    if cp >= 372 && cp <= 373 { return 119 }
+    if cp >= 374 && cp <= 375 { return 121 }
+    if cp >= 377 && cp <= 382 { return 122 }
+    if cp >= 7680 && cp <= 7681 { return 97 }
+    if cp >= 7682 && cp <= 7687 { return 98 }
+    if cp >= 7688 && cp <= 7689 { return 99 }
+    if cp >= 7690 && cp <= 7699 { return 100 }
+    if cp >= 7700 && cp <= 7709 { return 101 }
+    if cp >= 7710 && cp <= 7711 { return 102 }
+    if cp >= 7712 && cp <= 7713 { return 103 }
+    if cp >= 7714 && cp <= 7723 { return 104 }
+    if cp >= 7724 && cp <= 7727 { return 105 }
+    if cp >= 7728 && cp <= 7733 { return 107 }
+    if cp >= 7734 && cp <= 7741 { return 108 }
+    if cp >= 7742 && cp <= 7747 { return 109 }
+    if cp >= 7748 && cp <= 7755 { return 110 }
+    if cp >= 7756 && cp <= 7763 { return 111 }
+    if cp >= 7764 && cp <= 7767 { return 112 }
+    if cp >= 7768 && cp <= 7775 { return 114 }
+    if cp >= 7776 && cp <= 7785 { return 115 }
+    if cp >= 7786 && cp <= 7793 { return 116 }
+    if cp >= 7794 && cp <= 7803 { return 117 }
+    if cp >= 7804 && cp <= 7807 { return 118 }
+    if cp >= 7808 && cp <= 7817 { return 119 }
+    if cp >= 7818 && cp <= 7821 { return 120 }
+    if cp >= 7822 && cp <= 7823 { return 121 }
+    if cp >= 7824 && cp <= 7829 { return 122 }
+    if cp == 7830 { return 104 }
+    if cp == 7831 { return 116 }
+    if cp == 7832 { return 119 }
+    if cp == 7833 { return 121 }
+    if cp == 7834 { return 97 }
+    if cp == 7835 { return 115 }
+    if cp >= 7840 && cp <= 7863 { return 97 }
+    if cp >= 7864 && cp <= 7879 { return 101 }
+    if cp >= 7880 && cp <= 7883 { return 105 }
+    if cp >= 7884 && cp <= 7907 { return 111 }
+    if cp >= 7908 && cp <= 7921 { return 117 }
+    if cp >= 7922 && cp <= 7929 { return 121 }
+    if cp >= 7930 && cp <= 7931 { return 108 }
+    if cp >= 7932 && cp <= 7933 { return 118 }
+    if cp >= 7934 && cp <= 7935 { return 121 }
+    if cp == 940 { return 945 }
+    if cp == 941 { return 949 }
+    if cp == 942 { return 951 }
+    if cp == 943 || cp == 912 { return 953 }
+    if cp == 944 { return 965 }
+    if cp == 972 { return 959 }
+    if cp == 973 { return 965 }
+    if cp == 974 { return 969 }
+    cp
+}
+
+// Case-fold (fold_cp), fold Latin-1/Greek accents to their base,
+// drop combining and format characters inside tokens, and split on
+// anything that is not a letter or digit. Other non-ASCII sequences
+// stay in tokens byte for byte. Tokens truncate at MAX_TOKEN_BYTES
+// output bytes (whole UTF-8 sequences only), bounding vocabulary
+// entry size; documents and queries truncate identically. No
+// stemming or CJK segmentation is applied.
 pub fn tokenize(text: str) -> Vec<str> {
     let out = Vec.new<str>()
     let buf = std.bytes.Bytes.new()
+    // Once a codepoint does not fit the truncated token, nothing
+    // after it may fill the remaining bytes: the token is a true
+    // prefix of its folded form, never a splice of head and tail
+    // that collides with a different term.
+    let truncated = false
     let i: u64 = 0
     loop {
         if i >= text.len() { break }
         let b = text.byte(i)
         if is_token_byte(b) {
-            if buf.len() < MAX_TOKEN_BYTES {
+            if !truncated && buf.len() < MAX_TOKEN_BYTES {
                 if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+            } else {
+                truncated = true
             }
             i = i + 1
-        } else if b == 195 && i + 1 < text.len() {
-            let base = latin1_base(text.byte(i + 1))
-            if base == 0 {
-                if !buf.is_empty() { out.push(buf.to_str() ?? ""); buf.clear() }
-            } else if buf.len() < MAX_TOKEN_BYTES {
-                buf.push_byte(base)
+        } else if b < 128 {
+            if !buf.is_empty() { out.push(buf.to_str() ?? ""); buf.clear() }
+            truncated = false
+            i = i + 1
+        } else {
+            let decoded = decode_cp(text, i)
+            let cp = decoded.0
+            i = i + decoded.1
+            if is_dropped_cp(cp) {
+                continue
             }
-            i = i + 2
-        } else if i + 1 < text.len() && ((b == 204) || (b == 205 && text.byte(i + 1) <= 175)) {
-            // Combining diacritical mark: drop, keep the token open.
-            i = i + 2
-        } else if b == 226 && i + 2 < text.len() && text.byte(i + 1) == 128
-            && (text.byte(i + 2) == 139 || text.byte(i + 2) == 140 || text.byte(i + 2) == 141) {
-            i = i + 3
-        } else if b == 239 && i + 2 < text.len() && text.byte(i + 1) == 187 && text.byte(i + 2) == 191 {
-            i = i + 3
-        } else if b >= 128 {
-            let n = utf8_len(b)
-            if buf.len() + n <= MAX_TOKEN_BYTES && i + n <= text.len() {
-                let k: u64 = 0
-                loop {
-                    if k >= n { break }
-                    buf.push_byte(text.byte(i + k))
-                    k = k + 1
+            let folded = fold_cp(cp)
+            if is_separator_cp(cp)
+                && !(folded.0 >= 97 && folded.0 <= 122 && folded.0 != cp) {
+                if !buf.is_empty() { out.push(buf.to_str() ?? ""); buf.clear() }
+                truncated = false
+                continue
+            }
+            let parts: Vec<u64> = [folded.0, folded.1, folded.2]
+            for part in parts {
+                if part == 0 || is_dropped_cp(part) { continue }
+                if truncated { continue }
+                let mapped = token_cp(part)
+                if buf.len() + cp_bytes(mapped) <= MAX_TOKEN_BYTES {
+                    encode_cp(mut buf, mapped)
+                } else {
+                    truncated = true
                 }
             }
-            i = i + n
-        } else {
-            if !buf.is_empty() { out.push(buf.to_str() ?? ""); buf.clear() }
-            i = i + 1
         }
     }
     if !buf.is_empty() { out.push(buf.to_str() ?? "") }
@@ -335,14 +1041,63 @@ fn query_terms(text: str, drop_stopwords: bool) -> Vec<str> {
     out
 }
 
-// Levenshtein distance over bytes, exact.
+fn codepoints(s: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let decoded = decode_cp(s, i)
+        out.push(decoded.0)
+        i = i + decoded.1
+    }
+    out
+}
+
+// Levenshtein distance over codepoints, exact: substituting one
+// Greek letter for another is one edit, however many bytes each
+// takes. (Combining marks count separately; tokenized terms have
+// them dropped already, so fuzzy matching sees whole letters.)
+// Quadratic in the inputs with no bound — kept exact for
+// compatibility; do not expose it to unbounded strings. Use
+// edit_distance_bounded for untrusted input.
 pub fn edit_distance(a: str, b: str) -> u64 {
-    edit_distance_capped(a, b, a.len() + b.len())
+    let ac = codepoints(a)
+    let bc = codepoints(b)
+    edit_distance_capped_cps(ac, bc, ac.len() + bc.len())
+}
+
+// Bounded variant for untrusted input: .Some(distance) only when
+// both inputs fit MAX_EDIT_DISTANCE_INPUT_BYTES and the exact
+// distance is at most `cap` (itself clamped to that input bound,
+// so a huge cap cannot overflow the early-exit sentinel or widen
+// the work). .None means "over the input bound or farther than
+// cap" — the two are deliberately not distinguished, and neither
+// allocates beyond the bound: oversized inputs are refused by
+// byte length before any codepoint table is built, and a
+// codepoint-length gap over `cap` is refused before the DP table.
+pub fn edit_distance_bounded(a: str, b: str, cap: u64) -> Option<u64> {
+    if a.len() > MAX_EDIT_DISTANCE_INPUT_BYTES
+        || b.len() > MAX_EDIT_DISTANCE_INPUT_BYTES {
+        return .None
+    }
+    let limit = if cap > MAX_EDIT_DISTANCE_INPUT_BYTES {
+        MAX_EDIT_DISTANCE_INPUT_BYTES
+    } else { cap }
+    let ac = codepoints(a)
+    let bc = codepoints(b)
+    let gap = if ac.len() > bc.len() { ac.len() - bc.len() } else { bc.len() - ac.len() }
+    if gap > limit { return .None }
+    let distance = edit_distance_capped_cps(ac, bc, limit)
+    if distance > limit { .None } else { .Some(distance) }
 }
 
 // Distance, but stops as soon as every cell in a row exceeds `cap`
-// (returns cap + 1). Fuzzy expansion only needs to know "within cap".
+// (returns cap + 1).
 fn edit_distance_capped(a: str, b: str, cap: u64) -> u64 {
+    edit_distance_capped_cps(codepoints(a), codepoints(b), cap)
+}
+
+fn edit_distance_capped_cps(a: Vec<u64>, b: Vec<u64>, cap: u64) -> u64 {
     let n = a.len()
     let m = b.len()
     if n == 0 { return m }
@@ -363,7 +1118,7 @@ fn edit_distance_capped(a: str, b: str, cap: u64) -> u64 {
         let k: u64 = 1
         loop {
             if k > m { break }
-            let cost: u64 = if a.byte(i - 1) == b.byte(k - 1) { 0 } else { 1 }
+            let cost: u64 = if a[i - 1] == b[k - 1] { 0 } else { 1 }
             let del = prev[k] + 1
             let ins = cur[k - 1] + 1
             let sub = prev[k - 1] + cost
@@ -388,12 +1143,80 @@ struct Posting {
     tf: u64
 }
 
+// One distinct term of a document and where its posting sits in that
+// term's posting list, so removal swap-removes exactly that posting
+// instead of scanning the list (or rebuilding the index). A document's
+// entries are sorted by term, so when a swap moves another document's
+// posting its recorded position updates by binary search.
+struct DocTerm {
+    term: str
+    at: u64
+}
+
+@derive(Copy)
+struct TrieEdge {
+    byte: u8
+    node: u64
+}
+
+// Vocabulary trie node, arena-allocated in Index.trie (node 0 is the
+// root). Children are sorted by byte, so a depth-first walk visits
+// terms in lexicographic order. `term`/`df` are set only on the node
+// where a vocabulary term ends (`df` is its posting count); `max_df`
+// is the largest df in the subtree, which lets suggest prune subtrees
+// that cannot enter the bounded top-k. Terms whose df reaches zero
+// prune their now-empty nodes and freed arena slots are reused, so
+// add/remove churn cannot grow the trie.
+struct TrieNode {
+    children: Vec<TrieEdge>
+    term: str
+    df: u64
+    max_df: u64
+}
+
+fn trie_node() -> TrieNode {
+    TrieNode { children: Vec.new<TrieEdge>(), term: "", df: 0, max_df: 0 }
+}
+
 pub struct Index {
-    docs: Vec<Document>
-    ids: Map<str, u64>
-    doc_len: Vec<u64>
-    postings: Map<str, Vec<Posting>>
-    total_len: u64
+    // Internal state is priv: bare fields were effectively public,
+    // so a consumer could resurrect tombstones (alive), forge
+    // scope membership (scope_members), or desync postings from
+    // docs. Read via doc_count()/contains()/get()/search*().
+    // Document slots; removed documents leave a cleared tombstone
+    // whose slot is reused by a later add, so the slot vectors stay
+    // proportional to the peak live count, not to total churn.
+    priv docs: Vec<Document>
+    priv alive: Vec<bool>
+    priv live_docs: u64
+    priv free_slots: Vec<u64>
+    priv next_position: u64
+    priv ids: Map<str, u64>
+    priv doc_len: Vec<u64>
+    priv doc_terms: Vec<Vec<DocTerm>>
+    // Case-folded fields per slot (parallel to docs), so filter and
+    // facet checks never re-fold field values per candidate.
+    priv folded_fields: Vec<Vec<Field>>
+    // Per field-value membership and total document length, keyed
+    // by folded "name\nvalue": scoped search/suggest/statistics
+    // read scope size, average length, and membership from here in
+    // O(1) per check instead of folding every candidate's fields,
+    // and scoped BM25 never touches global statistics. Maintained
+    // incrementally on add/remove/replace/clear, deduplicated per
+    // document so a repeated field value counts once.
+    priv scope_members: Map<str, Set<u64>>
+    priv scope_total_len: Map<str, u64>
+    // Distinct-term entries summed over each scope's documents.
+    // This is the work budget for a scoped trie walk: past it,
+    // enumerating the scope's own terms is cheaper than walking
+    // past other tenants' terms, so expansion switches strategy
+    // (exact either way) and scoped cost stays proportional to
+    // the scope's own corpus, not the shared vocabulary.
+    priv scope_term_entries: Map<str, u64>
+    priv postings: Map<str, Vec<Posting>>
+    priv trie: Vec<TrieNode>
+    priv trie_free: Vec<u64>
+    priv total_len: u64
     // Public for compatibility/inspection, but search always uses the
     // validated effective values below: assigning NaN/inf/out-of-range
     // here cannot poison scores, and toggling `stopwords` after
@@ -404,7 +1227,7 @@ pub struct Index {
     pub k1: f64
     pub b: f64
     pub stopwords: bool
-    indexed_stopwords: bool
+    priv indexed_stopwords: bool
 }
 
 pub fn Index.new() -> Index {
@@ -414,17 +1237,30 @@ pub fn Index.new() -> Index {
 // Invalid parameters (NaN, infinite, k1 outside (0, MAX_K1], b outside
 // [0, 1]) fall back to the defaults, as before.
 pub fn Index.with_params(k1: f64, b: f64, stopwords: bool) -> Index {
-    Index {
+    let idx = Index {
         docs: Vec.new<Document>(),
+        alive: Vec.new<bool>(),
+        live_docs: 0,
+        free_slots: Vec.new<u64>(),
+        next_position: 0,
         ids: Map.new<str, u64>(),
         doc_len: Vec.new<u64>(),
+        doc_terms: Vec.new<Vec<DocTerm>>(),
+        folded_fields: Vec.new<Vec<Field>>(),
+        scope_members: Map.new<str, Set<u64>>(),
+        scope_total_len: Map.new<str, u64>(),
+        scope_term_entries: Map.new<str, u64>(),
         postings: Map.new<str, Vec<Posting>>(),
+        trie: Vec.new<TrieNode>(),
+        trie_free: Vec.new<u64>(),
         total_len: 0,
         k1: if valid_k1(k1) { k1 } else { 1.2 },
         b: if valid_b(b) { b } else { 0.75 },
         stopwords: stopwords,
         indexed_stopwords: stopwords,
     }
+    idx.trie.push(trie_node())
+    idx
 }
 
 // Strict constructor: invalid parameters are an error, never a default.
@@ -438,12 +1274,12 @@ pub fn Index.k1_value(idx: Index) -> f64 { if valid_k1(idx.k1) { idx.k1 } else {
 pub fn Index.b_value(idx: Index) -> f64 { if valid_b(idx.b) { idx.b } else { 0.75 } }
 pub fn Index.stopwords_enabled(idx: Index) -> bool { idx.indexed_stopwords }
 
-pub fn Index.doc_count(idx: Index) -> u64 { idx.docs.len() }
+pub fn Index.doc_count(idx: Index) -> u64 { idx.live_docs }
 pub fn Index.term_count(idx: Index) -> u64 { idx.postings.len() }
 
 pub fn Index.avg_doc_len(idx: Index) -> f64 {
-    if idx.docs.is_empty() { return 0.0 }
-    idx.total_len.to_f64() / idx.docs.len().to_f64()
+    if idx.live_docs == 0 { return 0.0 }
+    idx.total_len.to_f64() / idx.live_docs.to_f64()
 }
 
 pub fn Index.contains(idx: Index, id: str) -> bool {
@@ -452,16 +1288,357 @@ pub fn Index.contains(idx: Index, id: str) -> bool {
 
 pub fn Index.get(idx: Index, id: str) -> Option<Document> {
     let at = idx.ids.lookup(id)
-    if at is .None { return .None }
-    .Some(idx.docs[at ?? 0].clone())
+    if at is .Some(slot) {
+        if idx.alive[slot] { return .Some(idx.docs[slot].clone()) }
+    }
+    .None
 }
 
+// Document frequency from the trie terminal: O(term bytes), and the
+// posting list itself is never cloned or scanned for a count. This
+// is a global statistic: on a multi-tenant index it answers for
+// every tenant at once, so tenant-facing code must use
+// document_frequency_scoped (likewise doc_count/term_count).
 pub fn Index.document_frequency(idx: Index, term: str) -> u64 {
     let terms = query_terms(term, false)
     if terms.is_empty() { return 0 }
-    let list = idx.postings.lookup(terms[0])
-    if list is .None { return 0 }
-    (list ?? Vec.new<Posting>()).len()
+    let node = idx.trie_lookup(terms[0])
+    if node is .Some(at) { return idx.trie[at].df }
+    0
+}
+
+// Scoped document frequency: only documents passing the scope
+// filter count, so one tenant cannot probe another's vocabulary
+// through term frequencies. An invalid scope returns 0 (fail
+// closed). Cost follows the smaller of the term's posting list and
+// the scope itself (see scoped_df), never the other tenants'
+// share of the posting list.
+fn field_key(folded: Field) -> str { "${folded.name}\n${folded.value}" }
+
+fn scope_key_of(scope: Field) -> str {
+    field_key(field(fold_case(scope.name), fold_case(scope.value)))
+}
+
+fn Index.in_scope(idx: Index, key: str, slot: u64) -> bool {
+    let view = idx.scope_members.get_view(key)
+    if view is .Some(members) { return members.contains(slot) }
+    false
+}
+
+// (document count, total weighted length) inside a scope key.
+fn Index.scope_stats(idx: Index, key: str) -> (u64, u64) {
+    let count: u64 = 0
+    let view = idx.scope_members.get_view(key)
+    if view is .Some(members) { count = members.len() }
+    (count, idx.scope_total_len.lookup(key) ?? 0)
+}
+
+// Documents inside the scope, for tenant-facing code that must not
+// see global doc_count(). An invalid scope returns 0.
+pub fn Index.doc_count_scoped(idx: Index, scope: Field) -> u64 {
+    if !valid_field(scope) { return 0 }
+    idx.scope_stats(scope_key_of(scope)).0
+}
+
+// Average weighted document length inside the scope.
+pub fn Index.avg_doc_len_scoped(idx: Index, scope: Field) -> f64 {
+    if !valid_field(scope) { return 0.0 }
+    let stats = idx.scope_stats(scope_key_of(scope))
+    if stats.0 == 0 { return 0.0 }
+    stats.1.to_f64() / stats.0.to_f64()
+}
+
+// Posting-list index of `term` in the document at `slot`, by binary
+// search over its sorted distinct terms; .None when absent.
+fn Index.doc_term_at(idx: Index, slot: u64, term: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = idx.doc_terms[slot].len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if idx.doc_terms[slot][mid].term == term {
+            return .Some(idx.doc_terms[slot][mid].at)
+        }
+        if idx.doc_terms[slot][mid].term < term { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+// Document frequency of an already-tokenized term inside a scope.
+// Counting walks the smaller side: the term's posting list when it
+// is shorter than the scope, otherwise the scope's own members
+// (binary-searching each member's terms). Scanning the full posting
+// list unconditionally let another tenant set this tenant's query
+// cost — a term in 100k of their documents and none of yours cost
+// 100k membership checks per scoped suggest/expansion candidate.
+fn Index.scoped_df(idx: Index, key: str, term: str) -> u64 {
+    let view = idx.postings.get_view(term)
+    if view is .None { return 0 }
+    let members_view = idx.scope_members.get_view(key)
+    if members_view is .None { return 0 }
+    let count: u64 = 0
+    if view is .Some(list) {
+        if members_view is .Some(members) {
+            if members.len() < list.len() {
+                for slot in members.items_view() {
+                    if idx.alive[slot]
+                        && idx.doc_term_at(slot, term) is .Some(_) {
+                        count = count + 1
+                    }
+                }
+                return count
+            }
+        }
+        for posting in list {
+            if idx.in_scope(key, posting.doc) { count = count + 1 }
+        }
+    }
+    count
+}
+
+pub fn Index.document_frequency_scoped(idx: Index, scope: Field, term: str) -> u64 {
+    if !valid_field(scope) { return 0 }
+    let terms = query_terms(term, false)
+    if terms.is_empty() { return 0 }
+    idx.scoped_df(scope_key_of(scope), terms[0])
+}
+
+// Work budget for one scoped trie walk, as [spent, budget]. The
+// budget is the scope's own distinct-term entry count plus slack:
+// walking the shared trie past that point costs more than
+// enumerating the scope's own terms, so the walk aborts and the
+// caller recomputes exactly from the scope side. Another tenant
+// flooding the prefix/edit neighbourhood with high-df terms can
+// therefore set a scoped query's cost only up to roughly the
+// scope's own corpus size, never the flooded vocabulary size.
+// An empty work vector means unscoped: no budget, no charging.
+fn Index.scoped_work(idx: Index, key: str) -> Vec<u64> {
+    [0, (idx.scope_term_entries.lookup(key) ?? 0) + 1024]
+}
+
+fn charge_work(mut work: Vec<u64>, cost: u64) -> bool {
+    if work.is_empty() { return true }
+    if work[0] + cost > work[1] {
+        work[0] = work[1] + 1
+        return false
+    }
+    work[0] = work[0] + cost
+    true
+}
+
+// Exact scoped prefix candidates from the scope's own documents:
+// terms starting with `prefix` (excluding the exact term when
+// `exclude_exact`), ranked df-desc/term-asc, at most `cap`
+// retained — identical output to the trie walk, at cost
+// proportional to the scope's term entries.
+fn Index.scoped_prefix_candidates(idx: Index, key: str, prefix: str,
+    exclude_exact: bool, cap: u64) -> (Vec<str>, Vec<u64>) {
+    let counts = Map.new<str, u64>()
+    let view = idx.scope_members.get_view(key)
+    if view is .Some(members) {
+        for slot in members.items_view() {
+            if !idx.alive[slot] { continue }
+            for entry in idx.doc_terms[slot] {
+                if entry.term.starts_with(prefix)
+                    && !(exclude_exact && entry.term == prefix) {
+                    let seen = counts.lookup(entry.term) ?? 0
+                    counts.insert(entry.term.clone(), seen + 1)
+                }
+            }
+        }
+    }
+    let terms = Vec.new<str>()
+    let dfs = Vec.new<u64>()
+    counts.for_each({ term, df =>
+        terms.push(term.clone())
+        dfs.push(df)
+    })
+    let best_terms = Vec.new<str>()
+    let best_df = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= terms.len() { break }
+        suggest_candidate(mut best_terms, mut best_df, terms[i], dfs[i], cap)
+        i = i + 1
+    }
+    (best_terms, best_df)
+}
+
+// Exact scoped fuzzy candidates from the scope's own documents:
+// terms at edit distance 1..=cap from the query codepoints,
+// ranked by coverage like the trie walk. Distances are computed
+// once per distinct scope term (rejected terms are remembered),
+// so cost follows the scope's term entries, not the shared
+// edit neighbourhood.
+fn Index.scoped_fuzzy_candidates(idx: Index, key: str,
+    term_cps: Vec<u64>, cap: u64) -> (Vec<str>, Vec<u64>, Vec<u64>) {
+    let distances = Map.new<str, u64>()
+    let counts = Map.new<str, u64>()
+    let view = idx.scope_members.get_view(key)
+    if view is .Some(members) {
+        for slot in members.items_view() {
+            if !idx.alive[slot] { continue }
+            for entry in idx.doc_terms[slot] {
+                let known = distances.lookup(entry.term)
+                if known is .None {
+                    let dist = edit_distance_capped_cps(term_cps,
+                        codepoints(entry.term), cap)
+                    distances.insert(entry.term.clone(), dist)
+                    if dist >= 1 && dist <= cap {
+                        counts.insert(entry.term.clone(), 1)
+                    }
+                } else {
+                    let dist = known ?? 0
+                    if dist >= 1 && dist <= cap {
+                        let seen = counts.lookup(entry.term) ?? 0
+                        counts.insert(entry.term.clone(), seen + 1)
+                    }
+                }
+            }
+        }
+    }
+    let terms = Vec.new<str>()
+    let dfs = Vec.new<u64>()
+    counts.for_each({ term, df =>
+        terms.push(term.clone())
+        dfs.push(df)
+    })
+    let best_terms = Vec.new<str>()
+    let best_dist = Vec.new<u64>()
+    let best_df = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= terms.len() { break }
+        fuzzy_candidate(mut best_terms, mut best_dist, mut best_df,
+            terms[i], distances.lookup(terms[i]) ?? 0, dfs[i])
+        i = i + 1
+    }
+    (best_terms, best_dist, best_df)
+}
+
+// ---------- vocabulary trie ----------
+
+fn Index.trie_alloc(mut idx: Index) -> u64 {
+    if !idx.trie_free.is_empty() {
+        let popped = try idx.trie_free.pop()
+        if popped is .Ok(at) {
+            idx.trie[at] = trie_node()
+            return at
+        }
+    }
+    idx.trie.push(trie_node())
+    idx.trie.len() - 1
+}
+
+// Binary search a node's sorted children for `byte`:
+// (found, position or insertion point, child node).
+fn Index.trie_child(idx: Index, node: u64, byte: u8) -> (bool, u64, u64) {
+    let lo: u64 = 0
+    let hi = idx.trie[node].children.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        let edge = idx.trie[node].children[mid]
+        if edge.byte == byte { return (true, mid, edge.node) }
+        if edge.byte < byte { lo = mid + 1 } else { hi = mid }
+    }
+    (false, lo, 0)
+}
+
+fn Index.trie_lookup(idx: Index, term: str) -> Option<u64> {
+    let node: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= term.len() { break }
+        let found = idx.trie_child(node, term.byte(i))
+        if !found.0 { return .None }
+        node = found.2
+        i = i + 1
+    }
+    .Some(node)
+}
+
+// Record `term` at document frequency `df` after an add (the term is
+// new, or its df grew by one): create missing nodes on the path and
+// raise ancestors' max_df, which only grows on this path.
+fn Index.trie_note_added(mut idx: Index, term: str, df: u64) {
+    let node: u64 = 0
+    if idx.trie[node].max_df < df { idx.trie[node].max_df = df }
+    let i: u64 = 0
+    loop {
+        if i >= term.len() { break }
+        let byte = term.byte(i)
+        let found = idx.trie_child(node, byte)
+        if found.0 {
+            node = found.2
+        } else {
+            let child = idx.trie_alloc()
+            let inserted = try idx.trie[node].children.insert(
+                found.1, TrieEdge { byte: byte, node: child })
+            if inserted is .Err(_) { return }
+            node = child
+        }
+        if idx.trie[node].max_df < df { idx.trie[node].max_df = df }
+        i = i + 1
+    }
+    idx.trie[node].term = term.clone()
+    idx.trie[node].df = df
+}
+
+// Record `term` at document frequency `df` after a removal (its df
+// shrank by one; zero removes the term): recompute max_df bottom-up
+// along the path — O(term bytes × branching), independent of the
+// vocabulary — then prune nodes the removal emptied.
+fn Index.trie_note_removed(mut idx: Index, term: str, df: u64) {
+    let path: Vec<u64> = [0]
+    let node: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= term.len() { break }
+        let found = idx.trie_child(node, term.byte(i))
+        if !found.0 { return }
+        node = found.2
+        path.push(node)
+        i = i + 1
+    }
+    idx.trie[node].df = df
+    if df == 0 { idx.trie[node].term = "" }
+    let at = path.len()
+    loop {
+        if at == 0 { break }
+        at = at - 1
+        let current = path[at]
+        let best = idx.trie[current].df
+        let c: u64 = 0
+        loop {
+            if c >= idx.trie[current].children.len() { break }
+            let child_max = idx.trie[idx.trie[current].children[c].node].max_df
+            if child_max > best { best = child_max }
+            c = c + 1
+        }
+        idx.trie[current].max_df = best
+    }
+    if df > 0 { return }
+    let depth = path.len() - 1
+    loop {
+        if depth == 0 { break }
+        let current = path[depth]
+        if !idx.trie[current].term.is_empty() || !idx.trie[current].children.is_empty() {
+            break
+        }
+        let parent = path[depth - 1]
+        let found = idx.trie_child(parent, term.byte(depth - 1))
+        if found.0 {
+            // The position came from trie_child, so this cannot
+            // fail; if it ever did, stop pruning rather than free a
+            // node an edge still points at.
+            let removed = try idx.trie[parent].children.remove(found.1)
+            if removed is .Err(_) { break }
+        }
+        idx.trie[current] = trie_node()
+        idx.trie_free.push(current)
+        depth = depth - 1
+    }
 }
 
 fn add_tokens(mut tf: Map<str, u64>, tokens: Vec<str>, weight: u64, drop_stopwords: bool) {
@@ -480,37 +1657,100 @@ fn weighted_terms(idx: Index, d: Document) -> Map<str, u64> {
     tf
 }
 
-// Add a document. Re-adding an existing id replaces that document.
-// Validation runs before any mutation, so a rejected document (empty
-// or padded/control/over-long id, oversized title/body/fields, empty
-// field name/value, or a full index) leaves the index unchanged —
-// including the previous version of a replaced id.
+// Add a document. Re-adding an existing id replaces that document
+// (incrementally: the old version's postings are removed, the new
+// version's appended). Validation runs before any mutation, so a
+// rejected document (empty or padded/control/over-long id, oversized
+// title/body/fields, empty field name/value, or a full index) leaves
+// the index unchanged — including the previous version of a replaced
+// id. The returned position increases monotonically over the index's
+// lifetime; it is not a slot index (slots are reused after removal).
 pub fn Index.add(mut idx: Index, d: Document) -> Result<u64, str> {
     let checked = validate_document(d)
     if checked is .Err(msg) { return .Err(msg.clone()) }
-    if !idx.contains(d.id) && idx.docs.len() >= MAX_DOCS {
+    if !idx.contains(d.id) && idx.live_docs >= MAX_DOCS {
         return .Err("index is full (MAX_DOCS)")
     }
     if idx.contains(d.id) { idx.remove(d.id) }
     let tf = weighted_terms(idx, d)
-    let position = idx.docs.len()
+    let slot = idx.docs.len()
+    let reuse = false
+    if !idx.free_slots.is_empty() {
+        let popped = try idx.free_slots.pop()
+        if popped is .Ok(at) { slot = at; reuse = true }
+    }
     let length: u64 = 0
+    let entries = Vec.new<DocTerm>()
     tf.for_each({ term, count =>
         length = length + count
-        let list = idx.postings.lookup(term) ?? Vec.new<Posting>()
-        list.push(Posting { doc: position, tf: count })
-        idx.postings.insert(term.clone(), list)
+        let at: u64 = 0
+        let df: u64 = 0
+        // Append in place; cloning the list would make adding a
+        // document with a common term linear in that term's df.
+        let appended = idx.postings.modify(term, { mut list =>
+            at = list.len()
+            list.push(Posting { doc: slot, tf: count })
+            df = list.len()
+        })
+        if !appended {
+            idx.postings.insert(term.clone(), [Posting { doc: slot, tf: count }])
+            df = 1
+        }
+        idx.trie_note_added(term, df)
+        entries.push(DocTerm { term: term.clone(), at: at })
     })
-    idx.ids.insert(d.id.clone(), position)
-    idx.docs.push(d.clone())
-    idx.doc_len.push(length)
+    entries.sort_by({ x, y =>
+        if x.term < y.term { return .Less }
+        if x.term > y.term { return .Greater }
+        .Equal
+    })
+    let folded = folded_filters(d.fields)
+    if reuse {
+        idx.docs[slot] = d.clone()
+        idx.alive[slot] = true
+        idx.doc_len[slot] = length
+        idx.doc_terms[slot] = entries
+        idx.folded_fields[slot] = folded
+    } else {
+        idx.docs.push(d.clone())
+        idx.alive.push(true)
+        idx.doc_len.push(length)
+        idx.doc_terms.push(entries)
+        idx.folded_fields.push(folded)
+    }
+    let seen_keys = Vec.new<str>()
+    for f in idx.folded_fields[slot] {
+        let key = field_key(f)
+        if seen_keys.contains(key) { continue }
+        seen_keys.push(key.clone())
+        let existed = idx.scope_members.modify(key, { mut members =>
+            let _ = members.insert(slot)
+        })
+        if !existed {
+            let members = Set.new<u64>()
+            let _ = members.insert(slot)
+            idx.scope_members.insert(key.clone(), members)
+        }
+        let total = idx.scope_total_len.lookup(key) ?? 0
+        idx.scope_total_len.insert(key.clone(), total + length)
+        let term_entries = idx.scope_term_entries.lookup(key) ?? 0
+        idx.scope_term_entries.insert(key.clone(),
+            term_entries + idx.doc_terms[slot].len())
+    }
+    idx.ids.insert(d.id.clone(), slot)
+    idx.live_docs = idx.live_docs + 1
     idx.total_len = idx.total_len + length
+    let position = idx.next_position
+    idx.next_position = idx.next_position + 1
     .Ok(position)
 }
 
 // Atomic batch add: every document is validated and capacity-checked
-// before anything mutates, then the batch is applied to a rebuilt
-// copy and swapped in only on success. A failing batch leaves the
+// before anything mutates. After that pre-check no individual add can
+// fail — each document already validated, and live count can grow by
+// at most the distinct fresh ids the capacity check accounted for —
+// so applying the batch directly is atomic and costs only the batch,
+// not a rebuild of the existing corpus. A failing batch leaves the
 // index exactly as it was. Duplicate ids within the batch keep the
 // established replace semantics (last wins) and still count as added.
 pub fn Index.add_all(mut idx: Index, docs: Vec<Document>) -> Result<u64, str> {
@@ -521,121 +1761,250 @@ pub fn Index.add_all(mut idx: Index, docs: Vec<Document>) -> Result<u64, str> {
         if checked is .Err(msg) { return .Err(msg.clone()) }
         if !idx.contains(d.id) { fresh_ids.insert(d.id.clone(), 1) }
     }
-    if idx.docs.len() + fresh_ids.len() > MAX_DOCS {
+    if idx.live_docs + fresh_ids.len() > MAX_DOCS {
         return .Err("index is full (MAX_DOCS)")
     }
-    let fresh = Index.with_params(idx.k1_value(), idx.b_value(), idx.indexed_stopwords)
-    for d in idx.docs {
-        let r = fresh.add(d)
-        if r is .Err(msg) { return .Err(msg.clone()) }
-    }
     for d in docs {
-        let r = fresh.add(d)
+        let r = idx.add(d)
         if r is .Err(msg) { return .Err(msg.clone()) }
     }
-    idx.docs = fresh.docs
-    idx.ids = fresh.ids
-    idx.doc_len = fresh.doc_len
-    idx.postings = fresh.postings
-    idx.total_len = fresh.total_len
     .Ok(docs.len())
 }
 
-// Remove by id. Rebuilds postings from the remaining documents, which
-// keeps every statistic exact; cost is linear in the corpus.
+// Update the recorded posting position of `term` in the document at
+// `slot` after a swap-remove moved its posting to `at`. The document's
+// entries are sorted by term, so this is a binary search over that
+// document's distinct terms only.
+fn Index.doc_term_moved(mut idx: Index, slot: u64, term: str, at: u64) {
+    let lo: u64 = 0
+    let hi = idx.doc_terms[slot].len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if idx.doc_terms[slot][mid].term == term {
+            idx.doc_terms[slot][mid].at = at
+            return
+        }
+        if idx.doc_terms[slot][mid].term < term { lo = mid + 1 } else { hi = mid }
+    }
+}
+
+// Remove by id, incrementally: swap-remove exactly this document's
+// postings (each at its recorded position, fixing up the one posting
+// each swap moves), drop terms whose df reaches zero from the
+// postings and the trie, and free the document slot for reuse. Cost
+// is proportional to the removed document's distinct terms and their
+// lengths — never to the corpus or the vocabulary — and every
+// statistic (df, total length, live count) stays exact. The stored
+// document is cleared, not merely tombstoned, so removed text is not
+// retained.
 pub fn Index.remove(mut idx: Index, id: str) -> bool {
-    if !idx.contains(id) { return false }
-    let fresh = Index.with_params(idx.k1_value(), idx.b_value(), idx.indexed_stopwords)
-    for d in idx.docs {
-        if d.id != id {
-            let _ = fresh.add(d)
+    let found = idx.ids.lookup(id)
+    if found is .None { return false }
+    let slot = found ?? 0
+    let i: u64 = 0
+    loop {
+        if i >= idx.doc_terms[slot].len() { break }
+        let term = idx.doc_terms[slot][i].term.clone()
+        let at = idx.doc_terms[slot][i].at
+        let has_moved = false
+        let moved_doc: u64 = 0
+        let new_len: u64 = 0
+        let _ = idx.postings.modify(term, { mut list =>
+            let _gone = try list.swap_remove(at)
+            new_len = list.len()
+            if list.len() > at {
+                has_moved = true
+                moved_doc = list[at].doc
+            }
+        })
+        if new_len == 0 {
+            let _ = idx.postings.remove(term)
+            idx.trie_note_removed(term, 0)
+        } else {
+            idx.trie_note_removed(term, new_len)
+            if has_moved && moved_doc != slot {
+                idx.doc_term_moved(moved_doc, term, at)
+            }
+        }
+        i = i + 1
+    }
+    let seen_keys = Vec.new<str>()
+    for f in idx.folded_fields[slot] {
+        let key = field_key(f)
+        if seen_keys.contains(key) { continue }
+        seen_keys.push(key.clone())
+        let remaining: u64 = 0
+        let _ = idx.scope_members.modify(key, { mut members =>
+            let _ = members.remove(slot)
+            remaining = members.len()
+        })
+        if remaining == 0 {
+            let _ = idx.scope_members.remove(key)
+            let _ = idx.scope_total_len.remove(key)
+            let _ = idx.scope_term_entries.remove(key)
+        } else {
+            let total = idx.scope_total_len.lookup(key) ?? 0
+            idx.scope_total_len.insert(key.clone(), total - idx.doc_len[slot])
+            let term_entries = idx.scope_term_entries.lookup(key) ?? 0
+            idx.scope_term_entries.insert(key.clone(),
+                term_entries - idx.doc_terms[slot].len())
         }
     }
-    idx.docs = fresh.docs
-    idx.ids = fresh.ids
-    idx.doc_len = fresh.doc_len
-    idx.postings = fresh.postings
-    idx.total_len = fresh.total_len
+    let _ = idx.ids.remove(id)
+    idx.total_len = idx.total_len - idx.doc_len[slot]
+    idx.doc_len[slot] = 0
+    idx.docs[slot] = doc("", "", "")
+    idx.alive[slot] = false
+    idx.doc_terms[slot] = Vec.new<DocTerm>()
+    idx.folded_fields[slot] = Vec.new<Field>()
+    idx.free_slots.push(slot)
+    idx.live_docs = idx.live_docs - 1
     true
 }
 
 pub fn Index.clear(mut idx: Index) {
     idx.docs = Vec.new<Document>()
+    idx.alive = Vec.new<bool>()
+    idx.live_docs = 0
+    idx.free_slots = Vec.new<u64>()
+    idx.next_position = 0
     idx.ids = Map.new<str, u64>()
     idx.doc_len = Vec.new<u64>()
+    idx.doc_terms = Vec.new<Vec<DocTerm>>()
+    idx.folded_fields = Vec.new<Vec<Field>>()
+    idx.scope_members = Map.new<str, Set<u64>>()
+    idx.scope_total_len = Map.new<str, u64>()
+    idx.scope_term_entries = Map.new<str, u64>()
     idx.postings = Map.new<str, Vec<Posting>>()
+    idx.trie = Vec.new<TrieNode>()
+    idx.trie.push(trie_node())
+    idx.trie_free = Vec.new<u64>()
     idx.total_len = 0
 }
 
 // Vocabulary terms starting with `prefix`, most frequent first, then
 // alphabetical. Handy for search-as-you-type suggestions. The limit is
 // clamped to MAX_SUGGEST_LIMIT and only that many candidates are ever
-// retained while scanning the vocabulary (no full sort of matches).
+// retained. The walk starts at the prefix's trie node — terms outside
+// the prefix are never touched — and a subtree is pruned once the
+// retained top-k is full and the subtree's maximum df cannot displace
+// its worst entry (equal df would need a lexicographically smaller
+// term, and the walk visits terms in lexicographic order, so every
+// unvisited term is larger than every retained one). Worst-case work
+// is therefore proportional to the matches under the prefix, not to
+// the vocabulary; the common cases (few matches, or a full top-k of
+// frequent terms early in the walk) stop far sooner.
 pub fn Index.suggest(idx: Index, prefix: str, limit: u64) -> Vec<str> {
     idx.suggest_inner(prefix, limit, .None)
 }
 
 // Scoped suggest: only terms occurring in documents that pass the
 // scope filter, ranked by frequency within that scope. A tenant
-// cannot use suggestions as an oracle for another tenant's vocabulary.
-// An invalid scope yields no suggestions (fail closed).
+// cannot use suggestions as an oracle for another tenant's vocabulary,
+// and membership checks are O(1) — other tenants' field values are
+// never folded or scanned. An invalid scope yields no suggestions
+// (fail closed).
 pub fn Index.suggest_scoped(idx: Index, scope: Field, prefix: str, limit: u64) -> Vec<str> {
     if !valid_field(scope) { return Vec.new<str>() }
-    idx.suggest_inner(prefix, limit, .Some(scope))
+    idx.suggest_inner(prefix, limit, .Some(scope_key_of(scope)))
 }
 
-fn Index.suggest_inner(idx: Index, prefix: str, limit: u64, scope: Option<Field>) -> Vec<str> {
+// Bounded insertion into the suggestion top-k, best (df desc, term
+// asc) first; at most `cap` candidates are ever retained.
+fn suggest_candidate(mut best_terms: Vec<str>, mut best_df: Vec<u64>, term: str, df: u64, cap: u64) {
+    let at = best_terms.len()
+    let i: u64 = 0
+    loop {
+        if i >= best_terms.len() { break }
+        if df > best_df[i] || (df == best_df[i] && term < best_terms[i]) {
+            at = i
+            break
+        }
+        i = i + 1
+    }
+    if at < cap {
+        best_terms.push("")
+        best_df.push(0)
+        let j = best_terms.len() - 1
+        loop {
+            if j <= at { break }
+            best_terms[j] = best_terms[j - 1].clone()
+            best_df[j] = best_df[j - 1]
+            j = j - 1
+        }
+        best_terms[at] = term.clone()
+        best_df[at] = df
+        if best_terms.len() > cap {
+            best_terms = best_terms.slice(0, cap)
+            best_df = best_df.slice(0, cap)
+        }
+    }
+}
+
+// Depth-first walk of the prefix subtree in lexicographic term order,
+// retaining the bounded top-k. A subtree whose maximum df is at or
+// below the worst retained df is pruned whole: its terms can at best
+// tie that df, and a tie needs a smaller term than the retained worst,
+// which lexicographic order rules out for unvisited terms. Scoped df
+// never exceeds global df or the scope size, so the tighter of those
+// bounds prunes scoped walks; scoped counts walk the smaller of the
+// candidate term's posting list and the scope itself, never scanning
+// or re-folding other tenants' documents. A scoped walk also carries
+// a work budget (see scoped_work): exceeding it returns false and the
+// caller recomputes from the scope's own terms, so a flooded prefix
+// neighbourhood cannot set the query's cost. Unscoped walks pass an
+// empty work vector and always complete.
+fn Index.suggest_walk(idx: Index, node: u64, cap: u64, scope: Option<str>,
+    scope_size: u64, mut work: Vec<u64>,
+    mut best_terms: Vec<str>, mut best_df: Vec<u64>) -> bool {
+    let bound = idx.trie[node].max_df
+    if scope is .Some(_) && scope_size < bound { bound = scope_size }
+    if best_terms.len() >= cap && bound <= best_df[cap - 1] { return true }
+    if !charge_work(mut work, 1) { return false }
+    if idx.trie[node].df > 0 {
+        let df = idx.trie[node].df
+        if scope is .Some(key) {
+            let charge = if scope_size < df { scope_size } else { df }
+            if !charge_work(mut work, charge) { return false }
+            df = idx.scoped_df(key, idx.trie[node].term)
+        }
+        if df > 0 {
+            suggest_candidate(mut best_terms, mut best_df, idx.trie[node].term, df, cap)
+        }
+    }
+    for edge in idx.trie[node].children {
+        if !idx.suggest_walk(edge.node, cap, scope, scope_size, mut work,
+            mut best_terms, mut best_df) { return false }
+    }
+    true
+}
+
+fn Index.suggest_inner(idx: Index, prefix: str, limit: u64, scope: Option<str>) -> Vec<str> {
     let terms = query_terms(prefix, false)
     let cap = if limit > MAX_SUGGEST_LIMIT { MAX_SUGGEST_LIMIT } else { limit }
     if terms.is_empty() || cap == 0 { return Vec.new<str>() }
-    let head = terms[0]
-    // Allowed documents under the scope, computed once.
-    let allowed = Vec.new<bool>()
-    if scope is .Some(scope_field) {
-        for d in idx.docs { allowed.push(passes_filters(d, [scope_field.clone()])) }
+    if scope is .Some(key) {
+        let scope_size = idx.scope_stats(key).0
+        if scope_size == 0 { return Vec.new<str>() }
+        let node = idx.trie_lookup(terms[0])
+        if node is .None { return Vec.new<str>() }
+        let best_terms = Vec.new<str>()
+        let best_df = Vec.new<u64>()
+        let work = idx.scoped_work(key)
+        if idx.suggest_walk(node ?? 0, cap, scope, scope_size, mut work,
+            mut best_terms, mut best_df) {
+            return best_terms
+        }
+        return idx.scoped_prefix_candidates(key, terms[0], false, cap).0
     }
+    let node = idx.trie_lookup(terms[0])
+    if node is .None { return Vec.new<str>() }
     let best_terms = Vec.new<str>()
     let best_df = Vec.new<u64>()
-    idx.postings.for_each({ term, list =>
-        if term.starts_with(head) {
-            let df: u64 = 0
-            if allowed.is_empty() {
-                df = list.len()
-            } else {
-                for posting in list { if allowed[posting.doc] { df = df + 1 } }
-            }
-            if df > 0 {
-                // Bounded insertion, best (df desc, term asc) first.
-                let at = best_terms.len()
-                let i: u64 = 0
-                loop {
-                    if i >= best_terms.len() { break }
-                    if df > best_df[i] || (df == best_df[i] && term < best_terms[i]) {
-                        at = i
-                        break
-                    }
-                    i = i + 1
-                }
-                if at < cap {
-                    best_terms.push("")
-                    best_df.push(0)
-                    let j = best_terms.len() - 1
-                    loop {
-                        if j <= at { break }
-                        best_terms[j] = best_terms[j - 1].clone()
-                        best_df[j] = best_df[j - 1]
-                        j = j - 1
-                    }
-                    best_terms[at] = term.clone()
-                    best_df[at] = df
-                    if best_terms.len() > cap {
-                        best_terms = best_terms.slice(0, cap)
-                        best_df = best_df.slice(0, cap)
-                    }
-                }
-            }
-        }
-    })
+    let work = Vec.new<u64>()
+    let _ = idx.suggest_walk(node ?? 0, cap, scope, 0, mut work,
+        mut best_terms, mut best_df)
     best_terms
 }
 
@@ -644,88 +2013,232 @@ fn Index.suggest_inner(idx: Index, prefix: str, limit: u64, scope: Option<Field>
 struct Expansion {
     term: str
     weight: f64
+    // Document frequency in the search's scope (global when
+    // unscoped): the df BM25 idf must use, computed during
+    // expansion so scoring never recounts or leaks global df.
+    df: u64
 }
 
-fn Index.expand(idx: Index, term: str, q: Query) -> Vec<Expansion> {
-    let out = Vec.new<Expansion>()
-    if idx.postings.contains(term) {
-        out.push(Expansion { term: term.clone(), weight: 1.0 })
+// Collect the MAX_EXPANSIONS vocabulary terms under `node` with the
+// highest document frequency (in scope when scoped), excluding
+// `exclude` itself (the exact term, already added at full weight),
+// ties lexicographic. Ranking the cap by df instead of taking the
+// lexicographically first terms means a flood of one-document
+// terms cannot crowd a frequent term out of its own prefix
+// search. A subtree whose global max_df cannot beat the worst
+// retained df is pruned whole (scoped df never exceeds global df
+// or the scope size, and a tie would need a lexicographically
+// smaller term than the retained worst, which depth-first order
+// rules out for unvisited terms). A scoped walk carries the
+// scoped_work budget: exceeding it returns false and the caller
+// recomputes from the scope's own terms, so other tenants' terms
+// under the prefix cannot set the query's cost.
+fn Index.prefix_walk(idx: Index, node: u64, exclude: str, scope: Option<str>,
+    scope_size: u64, mut work: Vec<u64>,
+    mut best_terms: Vec<str>, mut best_df: Vec<u64>) -> bool {
+    let bound = idx.trie[node].max_df
+    if scope is .Some(_) && scope_size < bound { bound = scope_size }
+    if best_terms.len() >= MAX_EXPANSIONS
+        && bound <= best_df[MAX_EXPANSIONS - 1] { return true }
+    if !charge_work(mut work, 1) { return false }
+    if idx.trie[node].df > 0 && idx.trie[node].term != exclude {
+        let df = idx.trie[node].df
+        if scope is .Some(key) {
+            let charge = if scope_size < df { scope_size } else { df }
+            if !charge_work(mut work, charge) { return false }
+            df = idx.scoped_df(key, idx.trie[node].term)
+        }
+        if df > 0 {
+            suggest_candidate(mut best_terms, mut best_df, idx.trie[node].term, df,
+                MAX_EXPANSIONS)
+        }
     }
-    if q.prefix && term.len() >= 2 {
-        // Retain only the lexicographically first MAX_EXPANSIONS
-        // matches while scanning; never materialize/sort all matches.
-        let found = Vec.new<str>()
-        idx.postings.for_each({ vocab, _list =>
-            if vocab != term && vocab.starts_with(term) {
-                let at = found.len()
-                let i: u64 = 0
-                loop {
-                    if i >= found.len() { break }
-                    if vocab < found[i] { at = i; break }
-                    i = i + 1
-                }
-                if at < MAX_EXPANSIONS {
-                    found.push("")
-                    let j = found.len() - 1
-                    loop {
-                        if j <= at { break }
-                        found[j] = found[j - 1].clone()
-                        j = j - 1
-                    }
-                    found[at] = vocab.clone()
-                    if found.len() > MAX_EXPANSIONS { found = found.slice(0, MAX_EXPANSIONS) }
+    for edge in idx.trie[node].children {
+        if !idx.prefix_walk(edge.node, exclude, scope, scope_size, mut work,
+            mut best_terms, mut best_df) { return false }
+    }
+    true
+}
+
+// Bounded insertion into the fuzzy top-k, best first by coverage
+// score df/(1+distance), then distance ascending, then term
+// ascending; at most MAX_EXPANSIONS candidates are ever retained.
+// Coverage ranking means 32 one-document distance-1 terms cannot
+// crowd out a distance-2 term covering many documents, while at
+// equal df nearer terms still win.
+fn fuzzy_better(df: u64, dist: u64, term: str,
+    other_df: u64, other_dist: u64, other_term: str) -> bool {
+    let left = df * (1 + other_dist)
+    let right = other_df * (1 + dist)
+    if left != right { return left > right }
+    if dist != other_dist { return dist < other_dist }
+    term < other_term
+}
+
+fn fuzzy_candidate(mut best_terms: Vec<str>, mut best_dist: Vec<u64>,
+    mut best_df: Vec<u64>, term: str, dist: u64, df: u64) {
+    let at = best_terms.len()
+    let i: u64 = 0
+    loop {
+        if i >= best_terms.len() { break }
+        if fuzzy_better(df, dist, term, best_df[i], best_dist[i], best_terms[i]) {
+            at = i
+            break
+        }
+        i = i + 1
+    }
+    if at < MAX_EXPANSIONS {
+        best_terms.push("")
+        best_dist.push(0)
+        best_df.push(0)
+        let j = best_terms.len() - 1
+        loop {
+            if j <= at { break }
+            best_terms[j] = best_terms[j - 1].clone()
+            best_dist[j] = best_dist[j - 1]
+            best_df[j] = best_df[j - 1]
+            j = j - 1
+        }
+        best_terms[at] = term.clone()
+        best_dist[at] = dist
+        best_df[at] = df
+        if best_terms.len() > MAX_EXPANSIONS {
+            best_terms = best_terms.slice(0, MAX_EXPANSIONS)
+            best_dist = best_dist.slice(0, MAX_EXPANSIONS)
+            best_df = best_df.slice(0, MAX_EXPANSIONS)
+        }
+    }
+}
+
+// Levenshtein search over the trie, in codepoints: `row` is the
+// edit-distance row for the completed codepoints of the path
+// prefix against `term`, extended when a trie edge completes a
+// codepoint (`pending`/`acc` carry a partial UTF-8 sequence
+// between edges, since trie edges are bytes). Substituting one
+// Greek letter for another is therefore one edit, not two. A
+// branch is pruned when every cell of its row exceeds the edit
+// cap (the row minimum bounds any completion's distance), or
+// when even the best coverage score reachable under it — subtree
+// max_df at the row-minimum distance — is strictly below the
+// worst retained score. Work follows the edit neighborhood of
+// the term in the trie, never the whole vocabulary.
+fn Index.fuzzy_walk(idx: Index, node: u64, term: Vec<u64>, cap: u64, row: Vec<u64>,
+    pending: u64, acc: u64,
+    scope: Option<str>,
+    mut best_terms: Vec<str>, mut best_dist: Vec<u64>, mut best_df: Vec<u64>) {
+    for edge in idx.trie[node].children {
+        let byte = edge.byte.to_u64()
+        let next_pending = pending
+        let next_acc = acc
+        let completed: u64 = 0
+        let is_complete = false
+        if pending > 0 {
+            next_acc = acc * 64 + byte % 64
+            next_pending = pending - 1
+            if next_pending == 0 { completed = next_acc; is_complete = true }
+        } else if byte < 128 {
+            completed = byte
+            is_complete = true
+        } else if byte >= 240 {
+            next_pending = 3
+            next_acc = byte % 8
+        } else if byte >= 224 {
+            next_pending = 2
+            next_acc = byte % 16
+        } else if byte >= 192 {
+            next_pending = 1
+            next_acc = byte % 32
+        } else {
+            // A continuation byte cannot start a term codepoint
+            // (terms are valid UTF-8); treat it as its own unit
+            // rather than desynchronizing the walk.
+            completed = byte
+            is_complete = true
+        }
+        let next = row.clone()
+        if is_complete {
+            next = Vec.new<u64>()
+            next.push(row[0] + 1)
+            let j: u64 = 1
+            loop {
+                if j > term.len() { break }
+                let cost: u64 = if term[j - 1] == completed { 0 } else { 1 }
+                let del = row[j] + 1
+                let ins = next[j - 1] + 1
+                let sub = row[j - 1] + cost
+                let best = if del < ins { del } else { ins }
+                next.push(if sub < best { sub } else { best })
+                j = j + 1
+            }
+        }
+        let row_min = next[0]
+        for cell in next { if cell < row_min { row_min = cell } }
+        if row_min > cap { continue }
+        if best_terms.len() >= MAX_EXPANSIONS {
+            let worst = MAX_EXPANSIONS - 1
+            if idx.trie[edge.node].max_df * (1 + best_dist[worst])
+                < best_df[worst] * (1 + row_min) { continue }
+        }
+        let child = edge.node
+        if is_complete && idx.trie[child].df > 0 {
+            let dist = next[term.len()]
+            if dist >= 1 && dist <= cap {
+                let df = idx.trie[child].df
+                if scope is .Some(key) { df = idx.scoped_df(key, idx.trie[child].term) }
+                if df > 0 {
+                    fuzzy_candidate(mut best_terms, mut best_dist, mut best_df,
+                        idx.trie[child].term, dist, df)
                 }
             }
-        })
-        for vocab in found {
-            out.push(Expansion { term: vocab.clone(), weight: 0.75 })
+        }
+        idx.fuzzy_walk(child, term, cap, next, next_pending, next_acc, scope,
+            mut best_terms, mut best_dist, mut best_df)
+    }
+}
+
+fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>) -> Vec<Expansion> {
+    let out = Vec.new<Expansion>()
+    if idx.postings.contains(term) {
+        let df: u64 = 0
+        if scope is .Some(key) {
+            df = idx.scoped_df(key, term)
+        } else {
+            let node = idx.trie_lookup(term)
+            if node is .Some(at) { df = idx.trie[at].df }
+        }
+        if df > 0 {
+            out.push(Expansion { term: term.clone(), weight: 1.0, df: df })
+        }
+    }
+    if q.prefix && term.len() >= 2 {
+        let node = idx.trie_lookup(term)
+        if node is .Some(at) {
+            let found = Vec.new<str>()
+            let found_df = Vec.new<u64>()
+            idx.prefix_walk(at, term, scope, mut found, mut found_df)
+            let i: u64 = 0
+            loop {
+                if i >= found.len() { break }
+                out.push(Expansion { term: found[i].clone(), weight: 0.75, df: found_df[i] })
+                i = i + 1
+            }
         }
     }
     let fuzzy = if q.fuzzy > MAX_FUZZY { MAX_FUZZY } else { q.fuzzy }
     if fuzzy > 0 {
-        // Retain only the best MAX_EXPANSIONS by (distance, term);
-        // edit distance itself is capped so far terms exit early.
         let best_terms = Vec.new<str>()
         let best_dist = Vec.new<u64>()
-        idx.postings.for_each({ vocab, _list =>
-            if vocab != term {
-                let longer = if vocab.len() > term.len() { vocab.len() } else { term.len() }
-                let shorter = if vocab.len() < term.len() { vocab.len() } else { term.len() }
-                if longer - shorter <= fuzzy {
-                    let dist = edit_distance_capped(term, vocab, fuzzy)
-                    if dist >= 1 && dist <= fuzzy {
-                        let at = best_terms.len()
-                        let i: u64 = 0
-                        loop {
-                            if i >= best_terms.len() { break }
-                            if dist < best_dist[i]
-                                || (dist == best_dist[i] && vocab < best_terms[i]) {
-                                at = i
-                                break
-                            }
-                            i = i + 1
-                        }
-                        if at < MAX_EXPANSIONS {
-                            best_terms.push("")
-                            best_dist.push(0)
-                            let j = best_terms.len() - 1
-                            loop {
-                                if j <= at { break }
-                                best_terms[j] = best_terms[j - 1].clone()
-                                best_dist[j] = best_dist[j - 1]
-                                j = j - 1
-                            }
-                            best_terms[at] = vocab.clone()
-                            best_dist[at] = dist
-                            if best_terms.len() > MAX_EXPANSIONS {
-                                best_terms = best_terms.slice(0, MAX_EXPANSIONS)
-                                best_dist = best_dist.slice(0, MAX_EXPANSIONS)
-                            }
-                        }
-                    }
-                }
-            }
-        })
+        let best_df = Vec.new<u64>()
+        let term_cps = codepoints(term)
+        let row = Vec.new<u64>()
+        let j: u64 = 0
+        loop {
+            if j > term_cps.len() { break }
+            row.push(j)
+            j = j + 1
+        }
+        idx.fuzzy_walk(0, term_cps, fuzzy, row, 0, 0, scope,
+            mut best_terms, mut best_dist, mut best_df)
         let i: u64 = 0
         loop {
             if i >= best_terms.len() { break }
@@ -735,6 +2248,7 @@ fn Index.expand(idx: Index, term: str, q: Query) -> Vec<Expansion> {
                 out.push(Expansion {
                     term: best_terms[i].clone(),
                     weight: 1.0 / (1.0 + best_dist[i].to_f64()),
+                    df: best_df[i],
                 })
             }
             i = i + 1
@@ -743,16 +2257,25 @@ fn Index.expand(idx: Index, term: str, q: Query) -> Vec<Expansion> {
     out
 }
 
-fn passes_filters(d: Document, filters: Vec<Field>) -> bool {
-    for f in filters {
-        let want_name = lower_ascii(f.name)
-        let want_value = lower_ascii(f.value)
+// Filters compare case-folded (fold_case) on both sides: accents
+// and format characters must match exactly, only case may differ.
+// There is no query language to inject into — text is tokenized,
+// filters are structured name/value pairs matched exactly — so a
+// filter naming a field the document does not have (including a
+// homograph spelling of a real field) simply matches nothing.
+fn folded_filters(filters: Vec<Field>) -> Vec<Field> {
+    let out = Vec.new<Field>()
+    for f in filters { out.push(field(fold_case(f.name), fold_case(f.value))) }
+    out
+}
+
+// Filter check against the slot's pre-folded fields: no folding
+// work per candidate, however large the field values are.
+fn Index.passes_folded(idx: Index, slot: u64, folded: Vec<Field>) -> bool {
+    for f in folded {
         let ok = false
-        for own in d.fields {
-            if lower_ascii(own.name) == want_name
-                && lower_ascii(own.value) == want_value {
-                ok = true
-            }
+        for candidate in idx.folded_fields[slot] {
+            if candidate.name == f.name && candidate.value == f.value { ok = true }
         }
         if !ok { return false }
     }
@@ -783,148 +2306,350 @@ pub fn validate_query(q: Query) -> Result<bool, str> {
         if !valid_field(f) { return .Err("query filter is invalid or too large") }
     }
     for name in q.facet_fields {
-        if name.trim().is_empty() || name.len() > MAX_FIELD_NAME_BYTES || has_control(name, false) {
+        if name.is_empty() || name.len() > MAX_FIELD_NAME_BYTES
+            || name.trim().is_empty() || has_control(name, false) || has_format(name)
+            || has_replacement(name) {
             return .Err("query facet field is invalid")
         }
     }
     .Ok(true)
 }
 
-pub fn Index.search_checked(idx: Index, q: Query) -> Result<SearchResult, str> {
-    let checked = validate_query(q)
-    if checked is .Err(msg) { return .Err(msg.clone()) }
+fn Index.check_distinct_terms(idx: Index, q: Query) -> Result<bool, str> {
     // Distinct non-stopword terms are what drive work; cap them too.
+    // Callers run validate_query first, so text is already bounded.
     let distinct = Map.new<str, u64>()
     for t in tokenize(q.text) {
         if !(idx.indexed_stopwords && is_stopword(t)) { distinct.insert(t.clone(), 1) }
     }
     if distinct.len() > MAX_QUERY_TERMS { return .Err("query has too many terms") }
+    .Ok(true)
+}
+
+pub fn Index.search_checked(idx: Index, q: Query) -> Result<SearchResult, str> {
+    let checked = validate_query(q)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    let terms_checked = idx.check_distinct_terms(q)
+    if terms_checked is .Err(msg) { return .Err(msg.clone()) }
     .Ok(idx.search(q))
 }
 
 // Scoped search: the scope filter (tenant/ACL) is forced in front of
 // the query's own filters and cannot be removed or overridden by the
-// query, so empty/stopword browsing, facets, and hits stay inside the
-// scope. An invalid scope returns an empty result (fail closed).
-// The index itself has no authz: callers serving multiple tenants
-// must use this (or one index per tenant) and must not index secrets.
+// query, so empty/stopword browsing, facets, hits, and prefix/fuzzy
+// expansion stay inside the scope — expansion caps are spent on
+// in-scope terms only, and BM25 statistics (document count,
+// document frequencies, average length) are computed inside the
+// scope only, exactly as in an index of that tenant alone, so
+// another tenant's corpus cannot move scores, ranking, or be
+// probed through them. Faceting on the scope field
+// itself is suppressed, and a query filter on the scope field with
+// any other value fails closed, so a document carrying several
+// scope values cannot reveal the others through either path. An
+// invalid scope returns an empty result (fail closed). The index
+// itself has no authz: callers serving multiple tenants must use
+// this (or one index per tenant) and must not index secrets.
 pub fn Index.search_scoped(idx: Index, scope: Field, q: Query) -> SearchResult {
     if !valid_field(scope) {
         return SearchResult { hits: Vec.new<Hit>(), total: 0, facets: Vec.new<Facet>() }
     }
-    let scoped = query(q.text)
-    scoped.limit = q.limit
-    scoped.offset = q.offset
-    scoped.prefix = q.prefix
-    scoped.fuzzy = q.fuzzy
-    scoped.require_all = q.require_all
-    scoped.filters.push(scope.clone())
-    for f in q.filters {
-        if scoped.filters.len() <= MAX_FILTERS { scoped.filters.push(f.clone()) }
-    }
-    for name in q.facet_fields { scoped.facet_fields.push(name.clone()) }
-    idx.search_inner(scoped, true)
+    idx.search_inner(q, .Some(scope.clone()))
 }
 
 pub fn Index.search_scoped_checked(idx: Index, scope: Field, q: Query) -> Result<SearchResult, str> {
     if !valid_field(scope) { return .Err("scope filter is invalid") }
     let checked = validate_query(q)
     if checked is .Err(msg) { return .Err(msg.clone()) }
+    for f in q.filters {
+        if fold_case(f.name) == fold_case(scope.name)
+            && fold_case(f.value) != fold_case(scope.value) {
+            return .Err("query filter conflicts with scope")
+        }
+    }
+    let terms_checked = idx.check_distinct_terms(q)
+    if terms_checked is .Err(msg) { return .Err(msg.clone()) }
     .Ok(idx.search_scoped(scope, q))
 }
 
 // Infallible search with deterministic clamping: query bytes/terms,
-// filters, facet fields, limit, and fuzzy are capped at the MAX_*
-// constants. An invalid filter (empty/oversized name or value) fails
-// closed with an empty result rather than silently broadening.
+// facet fields, limit, and fuzzy are capped at the MAX_* constants
+// (only the first MAX_FACET_FIELDS facet fields are examined,
+// however the Query was built). Filters are the exception: more
+// than MAX_FILTERS fails closed with an empty result, because
+// examining only the first MAX_FILTERS would silently drop a
+// restrictive filter and broaden the query — the same reason an
+// invalid filter (empty/oversized name or value) fails closed
+// rather than being ignored.
 // An empty or stopword-only query browses every document passing the
 // filters — use search_scoped for multi-tenant data.
 pub fn Index.search(idx: Index, q: Query) -> SearchResult {
-    idx.search_inner(q, false)
+    idx.search_inner(q, .None)
 }
 
-fn Index.search_inner(idx: Index, q: Query, has_scope: bool) -> SearchResult {
+// True when the document at `slot` contains `term`, by binary search
+// over its sorted distinct terms. Hit matched-terms are rebuilt this
+// way for the returned page only, instead of maintaining a matched
+// list per candidate during scoring (whose linear dedup scan made
+// expansion-heavy queries quadratic in matched terms per document).
+fn Index.doc_has_term(idx: Index, slot: u64, term: str) -> bool {
+    idx.doc_term_at(slot, term) is .Some(_)
+}
+
+// Accumulate one expansion's BM25 contribution for one document,
+// registering it as a candidate on first sight. Shared by the
+// posting-list scoring walk and the scoped member walk so both
+// accumulate per-document contributions in expansion order and
+// produce bit-identical scores.
+fn note_candidate(mut cand_slots: Vec<u64>, mut scores: Vec<f64>,
+    mut cand_index: Map<u64, u64>, mut hit_mask: Vec<u64>, require_all: bool,
+    slot: u64, part: f64, credited_mask: u64) {
+    let cand: u64 = 0
+    let found = cand_index.lookup(slot)
+    if found is .Some(at) {
+        cand = at
+    } else {
+        cand = cand_slots.len()
+        cand_index.insert(slot, cand)
+        cand_slots.push(slot)
+        scores.push(0.0)
+        if require_all { hit_mask.push(0) }
+    }
+    scores[cand] = scores[cand] + part
+    if require_all { hit_mask[cand] = hit_mask[cand] | credited_mask }
+}
+
+fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>) -> SearchResult {
     let empty = SearchResult { hits: Vec.new<Hit>(), total: 0, facets: Vec.new<Facet>() }
-    let max_filters = if has_scope { MAX_FILTERS + 1 } else { MAX_FILTERS }
+    // Over-cap filters fail closed, scoped or not: clamping to the
+    // first MAX_FILTERS would drop the rest and broaden the query
+    // (and would skip the scope-conflict check below for a
+    // conflicting filter placed past the cap).
+    if q.filters.len() > MAX_FILTERS { return empty }
     let filters = Vec.new<Field>()
+    if scope is .Some(scope_field) { filters.push(scope_field.clone()) }
     for f in q.filters {
-        if filters.len() >= max_filters { break }
         if !valid_field(f) { return empty }
+        if scope is .Some(scope_field) {
+            // A filter on the scope field naming another value is
+            // a co-membership oracle for multi-valued documents
+            // (the facet path is suppressed for the same reason):
+            // fail closed instead of answering it. Repeating the
+            // scope value itself is redundant and harmless.
+            if fold_case(f.name) == fold_case(scope_field.name)
+                && fold_case(f.value) != fold_case(scope_field.value) {
+                return empty
+            }
+        }
         filters.push(f.clone())
     }
+    let folded = folded_filters(filters)
     let limit = if q.limit > MAX_LIMIT { MAX_LIMIT } else { q.limit }
     let terms = query_terms(q.text, idx.indexed_stopwords)
-    let n = idx.docs.len()
-    let scores = Vec.new<f64>()
-    let term_hits = Vec.new<u64>()
-    let seen_stamp = Vec.new<u64>()
-    let matched_per_doc = Vec.new<Vec<str>>()
-    let i: u64 = 0
-    loop {
-        if i >= n { break }
-        scores.push(0.0)
-        term_hits.push(0)
-        seen_stamp.push(0)
-        matched_per_doc.push(Vec.new<str>())
-        i = i + 1
-    }
+    // Scoped statistics: N and average length inside the scope
+    // only (df arrives per expansion, also scoped). Global
+    // statistics would let one tenant's corpus move — and be
+    // probed through — another tenant's scores and ranking.
+    let scope_key: Option<str> = .None
+    let live = idx.live_docs
     let avg_len = idx.avg_doc_len()
-    let k1 = idx.k1_value()
-    let b = idx.b_value()
-    let term_index: u64 = 0
-    for term in terms {
-        term_index = term_index + 1
-        for expansion in idx.expand(term, q) {
-            let list = idx.postings.lookup(expansion.term) ?? Vec.new<Posting>()
-            let idf = bm25_idf(n, list.len())
-            for posting in list {
-                let part = expansion.weight * idf
-                    * bm25_tf(k1, b, posting.tf, idx.doc_len[posting.doc], avg_len)
-                scores[posting.doc] = scores[posting.doc] + part
-                if seen_stamp[posting.doc] != term_index {
-                    seen_stamp[posting.doc] = term_index
-                    term_hits[posting.doc] = term_hits[posting.doc] + 1
+    if scope is .Some(scope_field) {
+        let key = scope_key_of(scope_field)
+        scope_key = .Some(key.clone())
+        let stats = idx.scope_stats(key)
+        if stats.0 == 0 { return empty }
+        live = stats.0
+        avg_len = stats.1.to_f64() / stats.0.to_f64()
+    }
+    // Candidate-sparse scoring: arrays are indexed by candidate
+    // ordinal, never by document slot, so a query's allocation and
+    // scan follow the posting lists it actually touches — not the
+    // slot count (peak live documents, tombstones included). A rare
+    // term in a huge or mostly-removed index costs its own postings.
+    // Contributions accumulate per document in the same term /
+    // expansion / posting order as a slot-indexed array would, so
+    // scores are bit-for-bit the ones the dense form produced.
+    let cand_slots = Vec.new<u64>()
+    let scores = Vec.new<f64>()
+    let distinct_expansions = Vec.new<str>()
+    if terms.is_empty() {
+        // Browsing: every live document is a candidate, score 0.
+        // Scoped, candidates come from the scope membership set, so
+        // browsing cost follows the tenant, not the whole index;
+        // unscoped, from the id map, not by scanning tombstones.
+        if scope_key is .Some(key) {
+            let view = idx.scope_members.get_view(key)
+            if view is .Some(members) {
+                for slot in members.items_view() {
+                    cand_slots.push(slot)
+                    scores.push(0.0)
                 }
-                if !matched_per_doc[posting.doc].contains(expansion.term) {
-                    matched_per_doc[posting.doc].push(expansion.term.clone())
+            }
+        } else {
+            idx.ids.for_each({ _id, slot =>
+                cand_slots.push(slot)
+                scores.push(0.0)
+            })
+        }
+    } else {
+        // Expansion overlap dedupe: the same vocabulary term can be
+        // reached from several query terms (exact for one, prefix
+        // or fuzzy for another). It scores ONCE, at the highest
+        // weight any query term gave it — counting it per query
+        // term would let overlapping expansions multiply one
+        // term's BM25 contribution and skew ranking by query
+        // phrasing. require_all still credits every query term
+        // whose expansion set contains the term (bitmask below,
+        // MAX_QUERY_TERMS <= 32 bits), so deduping the score does
+        // not lose the match. Distinct expansions keep first-seen
+        // order, so a query with no overlap accumulates scores in
+        // exactly the order it did before dedupe existed.
+        let best_weight = Map.new<str, f64>()
+        let best_df = Map.new<str, u64>()
+        let expansion_terms = Map.new<str, u64>()
+        let term_index: u64 = 0
+        for term in terms {
+            for expansion in idx.expand(term, q, scope_key) {
+                let known = best_weight.lookup(expansion.term)
+                if known is .Some(weight) {
+                    if expansion.weight > weight {
+                        best_weight.insert(expansion.term.clone(), expansion.weight)
+                    }
+                } else {
+                    best_weight.insert(expansion.term.clone(), expansion.weight)
+                    best_df.insert(expansion.term.clone(), expansion.df)
+                    distinct_expansions.push(expansion.term.clone())
+                }
+                let credited = expansion_terms.lookup(expansion.term)
+                let mask: u64 = 0
+                if credited is .Some(existing) { mask = existing }
+                expansion_terms.insert(expansion.term.clone(),
+                    mask | (1 << term_index))
+            }
+            term_index = term_index + 1
+        }
+        let full_mask: u64 = 0
+        let bit: u64 = 0
+        loop {
+            if bit >= terms.len() { break }
+            full_mask = full_mask | (1 << bit)
+            bit = bit + 1
+        }
+        let cand_index = Map.new<u64, u64>()
+        let hit_mask = Vec.new<u64>()
+        let k1 = idx.k1_value()
+        let b = idx.b_value()
+        for expansion_term in distinct_expansions {
+            let weight = best_weight.lookup(expansion_term) ?? 0.0
+            let df = best_df.lookup(expansion_term) ?? 0
+            let credited_mask = expansion_terms.lookup(expansion_term) ?? 0
+            // Borrow the posting list; cloning it would add a
+            // linear copy on top of the scoring scan itself.
+            let view = idx.postings.get_view(expansion_term)
+            if view is .Some(list) {
+                let idf = bm25_idf(live, df)
+                // Scoped, walk the smaller side like scoped_df: when
+                // the scope is smaller than the posting list, visit
+                // the scope's members and look the term up in each
+                // (tf via the member's posting index) instead of
+                // scanning every other tenant's posting for a term
+                // they happen to share. Contributions still land
+                // per document in expansion order, so scores are
+                // bit-identical to the posting walk.
+                let walked_members = false
+                if scope_key is .Some(key) {
+                    let members_view = idx.scope_members.get_view(key)
+                    if members_view is .Some(members) {
+                        if members.len() < list.len() {
+                            walked_members = true
+                            for slot in members.items_view() {
+                                if !idx.alive[slot] { continue }
+                                let at = idx.doc_term_at(slot, expansion_term)
+                                if at is .Some(posting_at) {
+                                    let part = weight * idf * bm25_tf(k1, b,
+                                        list[posting_at].tf, idx.doc_len[slot],
+                                        avg_len)
+                                    note_candidate(mut cand_slots, mut scores,
+                                        mut cand_index, mut hit_mask, q.require_all,
+                                        slot, part, credited_mask)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !walked_members {
+                    for posting in list {
+                        if scope_key is .Some(key) {
+                            if !idx.in_scope(key, posting.doc) { continue }
+                        }
+                        let part = weight * idf
+                            * bm25_tf(k1, b, posting.tf, idx.doc_len[posting.doc],
+                                avg_len)
+                        note_candidate(mut cand_slots, mut scores, mut cand_index,
+                            mut hit_mask, q.require_all, posting.doc, part,
+                            credited_mask)
+                    }
                 }
             }
         }
-    }
-    // Collect, filter, and order by score descending, id ascending.
-    // An empty query browses: every filtered document, score 0.
-    let order = Vec.new<u64>()
-    let d: u64 = 0
-    loop {
-        if d >= n { break }
-        let include = if terms.is_empty() {
-            true
-        } else if q.require_all {
-            term_hits[d] == terms.len()
-        } else {
-            term_hits[d] > 0
+        // Filter candidates here, where hit_mask lives.
+        let order = Vec.new<u64>()
+        let c: u64 = 0
+        loop {
+            if c >= cand_slots.len() { break }
+            let include = if q.require_all { hit_mask[c] == full_mask } else { true }
+            if include && idx.passes_folded(cand_slots[c], folded) {
+                order.push(c)
+            }
+            c = c + 1
         }
-        if include && passes_filters(idx.docs[d], filters) { order.push(d) }
-        d = d + 1
+        return idx.finish_search(q, scope, cand_slots, scores, mut order,
+            distinct_expansions, limit)
     }
+    let order = Vec.new<u64>()
+    let c: u64 = 0
+    loop {
+        if c >= cand_slots.len() { break }
+        if idx.alive[cand_slots[c]] && idx.passes_folded(cand_slots[c], folded) {
+            order.push(c)
+        }
+        c = c + 1
+    }
+    idx.finish_search(q, scope, cand_slots, scores, mut order, distinct_expansions, limit)
+}
+
+// Order candidates (score descending, id ascending — equal scores
+// page deterministically), count facets over the full matched set,
+// and materialize the requested page. Matched terms are rebuilt per
+// returned hit from the distinct expansions in first-seen order,
+// which is exactly the order scoring would have appended them.
+fn Index.finish_search(idx: Index, q: Query, scope: Option<Field>,
+    cand_slots: Vec<u64>, scores: Vec<f64>, mut order: Vec<u64>,
+    distinct_expansions: Vec<str>, limit: u64) -> SearchResult {
     order.sort_by({ x, y =>
         if scores[x] > scores[y] { return .Less }
         if scores[x] < scores[y] { return .Greater }
-        if idx.docs[x].id < idx.docs[y].id { return .Less }
-        if idx.docs[x].id > idx.docs[y].id { return .Greater }
+        if idx.docs[cand_slots[x]].id < idx.docs[cand_slots[y]].id { return .Less }
+        if idx.docs[cand_slots[x]].id > idx.docs[cand_slots[y]].id { return .Greater }
         .Equal
     })
-    let facets = build_facets(idx.docs, order, q.facet_fields)
+    let order_slots = Vec.new<u64>()
+    for cand in order { order_slots.push(cand_slots[cand]) }
+    let facets = build_facets(idx, order_slots, q.facet_fields, scope)
     let hits = Vec.new<Hit>()
     let pos = q.offset
     loop {
         if pos >= order.len() || hits.len() >= limit { break }
-        let at = order[pos]
+        let cand = order[pos]
+        let at = cand_slots[cand]
+        let matched = Vec.new<str>()
+        for term in distinct_expansions {
+            if idx.doc_has_term(at, term) { matched.push(term.clone()) }
+        }
         hits.push(Hit {
             id: idx.docs[at].id.clone(),
             title: idx.docs[at].title.clone(),
-            score: scores[at],
-            matched: matched_per_doc[at].clone(),
+            score: scores[cand],
+            matched: matched,
         })
         pos = pos + 1
     }
@@ -933,28 +2658,48 @@ fn Index.search_inner(idx: Index, q: Query, has_scope: bool) -> SearchResult {
 
 // Facets count documents, not value occurrences: a value repeated in
 // one document counts once for that document, facet fields are
-// deduplicated case-insensitively, and values group case-insensitively
-// (matching filter comparison), displaying the first-seen casing.
-// Counting is map-based, not quadratic in the matched set.
-fn build_facets(docs: Vec<Document>, order: Vec<u64>, facet_fields: Vec<str>) -> Vec<Facet> {
+// deduplicated case-folded, and values group case-folded (matching
+// filter comparison), displaying the first-seen casing. Only the
+// first MAX_FACET_FIELDS entries are examined, however the Query was
+// built, so a directly-mutated facet list cannot drive unbounded
+// work. Scoped, faceting on the scope field itself is suppressed:
+// its other values on multi-valued documents are not the caller's
+// to enumerate. Counting is map-based over pre-folded fields, not
+// quadratic in the matched set, and the returned list is truncated
+// to MAX_FACET_VALUES after sorting (count descending, then field
+// and value ascending), so a high-cardinality field cannot drive
+// unbounded output however the query was built.
+fn build_facets(idx: Index, order: Vec<u64>, facet_fields: Vec<str>,
+    scope: Option<Field>) -> Vec<Facet> {
     let facets = Vec.new<Facet>()
     let positions = Map.new<str, u64>()
     let seen_fields = Vec.new<str>()
+    let examined: u64 = 0
     for name in facet_fields {
-        if seen_fields.len() >= MAX_FACET_FIELDS { break }
-        if name.trim().is_empty() || name.len() > MAX_FIELD_NAME_BYTES || has_control(name, false) {
+        if examined >= MAX_FACET_FIELDS { break }
+        examined = examined + 1
+        if name.is_empty() || name.len() > MAX_FIELD_NAME_BYTES
+            || name.trim().is_empty() || has_control(name, false) || has_format(name)
+            || has_replacement(name) {
             continue
         }
-        let lowered_name = lower_ascii(name)
-        if seen_fields.contains(lowered_name) { continue }
-        seen_fields.push(lowered_name.clone())
+        let folded_name = fold_case(name)
+        if scope is .Some(scope_field) {
+            if folded_name == fold_case(scope_field.name) { continue }
+        }
+        if seen_fields.contains(folded_name) { continue }
+        seen_fields.push(folded_name.clone())
         for at in order {
             let counted = Vec.new<str>()
-            for value in docs[at].field_values(name) {
-                let lowered_value = lower_ascii(value)
-                if counted.contains(lowered_value) { continue }
-                counted.push(lowered_value.clone())
-                let key = "${lowered_name}\n${lowered_value}"
+            let fi: u64 = 0
+            loop {
+                if fi >= idx.folded_fields[at].len() { break }
+                let own = idx.folded_fields[at][fi]
+                fi = fi + 1
+                if own.name != folded_name { continue }
+                if counted.contains(own.value) { continue }
+                counted.push(own.value.clone())
+                let key = "${folded_name}\n${own.value}"
                 let existing = positions.lookup(key)
                 if existing is .Some(pos) {
                     let bumped = facets[pos].clone()
@@ -962,7 +2707,11 @@ fn build_facets(docs: Vec<Document>, order: Vec<u64>, facet_fields: Vec<str>) ->
                     facets[pos] = bumped
                 } else {
                     positions.insert(key.clone(), facets.len())
-                    facets.push(Facet { field: name.clone(), value: value.clone(), count: 1 })
+                    facets.push(Facet {
+                        field: name.clone(),
+                        value: idx.docs[at].fields[fi - 1].value.clone(),
+                        count: 1,
+                    })
                 }
             }
         }
@@ -977,7 +2726,11 @@ fn build_facets(docs: Vec<Document>, order: Vec<u64>, facet_fields: Vec<str>) ->
         if x.value > y.value { return .Greater }
         .Equal
     })
-    facets
+    if facets.len() > MAX_FACET_VALUES {
+        facets.slice(0, MAX_FACET_VALUES)
+    } else {
+        facets
+    }
 }
 
 // Convenience wrapper for the common case.
@@ -991,11 +2744,34 @@ pub fn Index.search_text(idx: Index, text: str, limit: u64) -> Vec<Hit> {
 // the same BM25 formula and weights as the index. This is the honest
 // baseline the benchmark compares against: identical scoring, no
 // precomputed postings, exact terms only. Query terms, limit, and the
-// scanned corpus are capped at the same MAX_* bounds as the index.
+// scanned corpus are capped at the same MAX_* bounds as the index,
+// and documents the index would reject (invalid or oversized) are
+// skipped while duplicate ids keep the last version, exactly as
+// adding the same documents to an index would leave it — the scan
+// never returns hits the index could not contain.
 pub fn naive_search(docs: Vec<Document>, text: str, limit: u64) -> Vec<Hit> {
     let terms = query_terms(text, true)
     let cap_limit = if limit > MAX_LIMIT { MAX_LIMIT } else { limit }
-    let n = if docs.len() > MAX_DOCS { MAX_DOCS } else { docs.len() }
+    let scanned = if docs.len() > MAX_DOCS { MAX_DOCS } else { docs.len() }
+    let last_at = Map.new<str, u64>()
+    let si: u64 = 0
+    loop {
+        if si >= scanned { break }
+        if validate_document(docs[si]) is .Ok(_) {
+            last_at.insert(docs[si].id.clone(), si)
+        }
+        si = si + 1
+    }
+    let kept = Vec.new<Document>()
+    si = 0
+    loop {
+        if si >= scanned { break }
+        if last_at.lookup(docs[si].id) == .Some(si) {
+            kept.push(docs[si].clone())
+        }
+        si = si + 1
+    }
+    let n = kept.len()
     let per_doc = Vec.new<Vec<u64>>()
     let lengths = Vec.new<u64>()
     let df = Vec.new<u64>()
@@ -1004,7 +2780,7 @@ pub fn naive_search(docs: Vec<Document>, text: str, limit: u64) -> Vec<Hit> {
     let di: u64 = 0
     loop {
         if di >= n { break }
-        let d = docs[di]
+        let d = kept[di]
         let counts = Vec.new<u64>()
         for _term in terms { counts.push(0) }
         let length: u64 = 0
@@ -1043,7 +2819,7 @@ pub fn naive_search(docs: Vec<Document>, text: str, limit: u64) -> Vec<Hit> {
             t = t + 1
         }
         if score > 0.0 {
-            hits.push(Hit { id: docs[i].id.clone(), title: docs[i].title.clone(), score: score, matched: matched })
+            hits.push(Hit { id: kept[i].id.clone(), title: kept[i].title.clone(), score: score, matched: matched })
         }
         i = i + 1
     }
@@ -1079,8 +2855,15 @@ fn naive_count(mut counts: Vec<u64>, terms: Vec<str>, tokens: Vec<str>, weight: 
 // casual tampering; it is not a signature — anyone who can rewrite
 // the file can recompute it, so untrusted files still need an
 // external signature. The file contains every document in full:
-// treat it as sensitive data. Legacy v1 files (no checksum) still
-// load, with the same parameter/document validation.
+// treat it as sensitive data. Legacy v1 files (no checksum) load
+// only through the explicit from_json_legacy / load_legacy opt-in,
+// with the same parameter/document validation; the default
+// from_json / load require the current checksummed format, so
+// stripping the checksum and renumbering the version cannot
+// downgrade a caller who never opted in. Unknown top-level fields
+// are rejected in every form: the checksum covers the canonical
+// payload, so a field outside it must not ride along unexamined
+// for some other consumer to interpret.
 
 @derive(std.Json)
 struct Persisted {
@@ -1101,17 +2884,95 @@ struct PersistedV2 {
     checksum: str
 }
 
+// True when every top-level key of the JSON object in `text` is in
+// `allowed`. The std decoder ignores unknown fields, and the v2
+// checksum is computed over the canonical re-encoding, so without
+// this an added top-level field would survive a checksum-valid
+// load unexamined. Keys must be plain (the encoder never escapes
+// them); an escaped key, an unknown key, or unbalanced structure
+// fails closed. Nested content is the decoder's and validators'
+// job; string contents (document text quoting JSON, say) are
+// skipped with escape handling, never mistaken for keys.
+fn json_top_keys_ok(text: str, allowed: Vec<str>) -> bool {
+    let depth: u64 = 0
+    let in_string = false
+    let escaped = false
+    let expect_key = false
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let byte = text.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if byte == 92 {
+                escaped = true
+            } else if byte == 34 {
+                in_string = false
+            }
+            i = i + 1
+            continue
+        }
+        if byte == 34 {
+            if depth == 1 && expect_key {
+                let start = i + 1
+                let j = start
+                let closed = false
+                loop {
+                    if j >= text.len() { break }
+                    let key_byte = text.byte(j)
+                    if key_byte == 92 { return false }
+                    if key_byte == 34 { closed = true; break }
+                    j = j + 1
+                }
+                if !closed { return false }
+                if !allowed.contains(text[start..j].clone()) { return false }
+                expect_key = false
+                i = j + 1
+                continue
+            }
+            in_string = true
+            i = i + 1
+            continue
+        }
+        if byte == 123 || byte == 91 {
+            depth = depth + 1
+            if depth == 1 && byte == 123 { expect_key = true }
+            i = i + 1
+            continue
+        }
+        if byte == 125 || byte == 93 {
+            if depth == 0 { return false }
+            depth = depth - 1
+            expect_key = false
+            i = i + 1
+            continue
+        }
+        if byte == 44 && depth == 1 { expect_key = true }
+        i = i + 1
+    }
+    depth == 0 && !in_string
+}
+
 fn payload_checksum(payload: Persisted) -> str {
     std.enc.hex_str(std.hash.blake3(std.bytes.of_str(std.json.encode(payload))))
 }
 
 pub fn Index.to_json(idx: Index) -> str {
+    // Live documents only; tombstone slots never serialize.
+    let documents = Vec.new<Document>()
+    let i: u64 = 0
+    loop {
+        if i >= idx.docs.len() { break }
+        if idx.alive[i] { documents.push(idx.docs[i].clone()) }
+        i = i + 1
+    }
     let payload = Persisted {
         version: FORMAT_VERSION,
         k1: idx.k1_value(),
         b: idx.b_value(),
         stopwords: idx.indexed_stopwords,
-        documents: idx.docs.clone(),
+        documents: documents,
     }
     std.json.encode(PersistedV2 {
         version: payload.version,
@@ -1128,17 +2989,65 @@ fn index_from_payload(data: Persisted) -> Result<Index, str> {
         return .Err("ranking parameters are out of range")
     }
     if data.documents.len() > MAX_DOCS { return .Err("too many documents") }
+    // Validate the whole payload before building anything: a
+    // crafted file (duplicate ids, spoof-format ids, oversized
+    // documents, aggregate size beyond the input bound) is
+    // rejected without partially indexing it first. The document
+    // count bound is necessarily checked after JSON decoding —
+    // the 64 MiB input bound is what limits decode expansion.
+    let seen_ids = Map.new<str, u64>()
+    let total_bytes: u64 = 0
+    for d in data.documents {
+        let checked = validate_document(d)
+        if checked is .Err(msg) { return .Err(msg.clone()) }
+        if seen_ids.contains(d.id) { return .Err("duplicate document id: ${d.id}") }
+        seen_ids.insert(d.id.clone(), 1)
+        total_bytes = total_bytes + d.id.len() + d.title.len() + d.body.len()
+        for f in d.fields { total_bytes = total_bytes + f.name.len() + f.value.len() }
+        if total_bytes > MAX_INDEX_JSON_BYTES {
+            return .Err("index documents are too large in aggregate")
+        }
+    }
     let idx = Index.with_params(data.k1, data.b, data.stopwords)
     for d in data.documents {
-        if idx.contains(d.id) { return .Err("duplicate document id: ${d.id}") }
         let added = idx.add(d)
         if added is .Err(msg) { return .Err(msg.clone()) }
     }
     .Ok(idx)
 }
 
+// Default load: only the current format version with a valid
+// checksum and no unknown top-level fields. Legacy v1 files (no
+// checksum) are rejected here, so a downgrade that strips the
+// checksum and renumbers the version cannot slip a rewritten index
+// past a caller who never opted into the old format. The checksum
+// is still not a signature — sign externally across trust
+// boundaries.
 pub fn Index.from_json(text: str) -> Result<Index, str> {
+    Index.from_json_inner(text, false)
+}
+
+// Explicit legacy opt-in for migrating pre-checksum files: also
+// accepts format v1 (no checksum), under the same shape,
+// parameter, and document validation. Current-format files load
+// here too, so a migration path can read either and re-save as v2.
+// Never use this on files from an untrusted source.
+pub fn Index.from_json_legacy(text: str) -> Result<Index, str> {
+    Index.from_json_inner(text, true)
+}
+
+// Strict load, kept as an explicit alias of the default from_json
+// for callers who pinned the strict form by name.
+pub fn Index.from_json_strict(text: str) -> Result<Index, str> {
+    Index.from_json_inner(text, false)
+}
+
+fn Index.from_json_inner(text: str, allow_legacy: bool) -> Result<Index, str> {
     if text.len() > MAX_INDEX_JSON_BYTES { return .Err("index json is too large") }
+    if !json_top_keys_ok(text,
+        ["version", "k1", "b", "stopwords", "documents", "checksum"]) {
+        return .Err("index json has unknown top-level fields")
+    }
     let parsed_v2 = try std.json.decode<PersistedV2>(text)
     if parsed_v2 is .Ok(data) {
         if data.version != FORMAT_VERSION {
@@ -1155,6 +3064,9 @@ pub fn Index.from_json(text: str) -> Result<Index, str> {
             return .Err("index checksum mismatch")
         }
         return index_from_payload(payload)
+    }
+    if !allow_legacy {
+        return .Err("index json is malformed or legacy format is not accepted")
     }
     // Legacy v1: no checksum field. A v2-shaped file that failed the
     // v2 decode (e.g. missing checksum) must not slip through here.
@@ -1178,8 +3090,138 @@ pub fn Index.save(idx: Index, path: str) needs { std.sys.Fs } fails { std.sys.Io
 }
 
 // Bounded load: files over MAX_INDEX_JSON_BYTES are rejected by the
-// bounded reader instead of being read whole into memory.
+// bounded reader instead of being read whole into memory. Like
+// from_json, this requires the current checksummed format.
 pub fn Index.load(path: str) -> Result<Index, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let bytes = std.sys.Fs.read_regular_bounded(path, MAX_INDEX_JSON_BYTES)?
     Index.from_json(bytes.to_str()?)
+}
+
+// Bounded legacy load: from_json_legacy over a file, for migrating
+// pre-checksum files. Never use on untrusted files.
+pub fn Index.load_legacy(path: str) -> Result<Index, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_INDEX_JSON_BYTES)?
+    Index.from_json_legacy(bytes.to_str()?)
+}
+
+// Bounded strict load: from_json_strict over a file (alias of load).
+pub fn Index.load_strict(path: str) -> Result<Index, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_INDEX_JSON_BYTES)?
+    Index.from_json_strict(bytes.to_str()?)
+}
+
+// ---------- signed persistence (opt-in) ----------
+//
+// The v2 checksum detects corruption, not a determined rewrite:
+// anyone who can edit the file can recompute it. Callers whose
+// index file crosses a trust boundary opt in here instead. The
+// envelope carries the exact to_json() payload as a string plus
+// an HMAC-SHA256 (hex) over a domain-separated copy of it, under
+// a caller-supplied key of at least MIN_SIGNING_KEY_BYTES of
+// CSPRNG material. HMAC is symmetric — every verifier can also
+// sign — so keep the key in a secret store, never derive it from
+// a password, and do not reuse a key from another protocol.
+// Verification pins version and algorithm, checks the signature
+// shape, compares in constant time, and only then parses the
+// payload through from_json_strict, so a legacy v1 payload is
+// refused even inside a correctly signed envelope and a payload
+// rewritten with a fresh checksum still fails the MAC. Plain
+// from_json requires the checksummed format but not a signature.
+
+@derive(std.Json)
+struct PersistedSigned {
+    version: u64
+    alg: str
+    payload: str
+    signature: str
+}
+
+fn signing_key_problem(key: Vec<u8>) -> str {
+    if key.len() < MIN_SIGNING_KEY_BYTES {
+        return "signing key is shorter than ${MIN_SIGNING_KEY_BYTES} bytes"
+    }
+    // A repeated-byte key is a placeholder, not key material.
+    let repeated = true
+    for byte in key { if byte != key[0] { repeated = false } }
+    if repeated { return "signing key is a repeated-byte placeholder" }
+    ""
+}
+
+fn signed_mac_hex(key: Vec<u8>, payload: str) -> str {
+    let mac = std.crypto.hmac_sha256(key,
+        std.bytes.of_str("bloodstack-search/index-signature/v1\n${payload}"))
+    std.enc.hex_str(mac)
+}
+
+fn is_lower_hex(text: str, len: u64) -> bool {
+    if text.len() != len { return false }
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let byte = text.byte(i)
+        let digit = byte >= 48 && byte <= 57
+        let lower = byte >= 97 && byte <= 102
+        if !digit && !lower { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn Index.to_json_signed(idx: Index, key: Vec<u8>) -> Result<str, str> {
+    let problem = signing_key_problem(key)
+    if !problem.is_empty() { return .Err(problem) }
+    let payload = idx.to_json()
+    .Ok(std.json.encode(PersistedSigned {
+        version: 1,
+        alg: "hmac-sha256",
+        payload: payload.clone(),
+        signature: signed_mac_hex(key, payload),
+    }))
+}
+
+pub fn Index.from_json_signed(text: str, key: Vec<u8>) -> Result<Index, str> {
+    let problem = signing_key_problem(key)
+    if !problem.is_empty() { return .Err(problem) }
+    if text.len() > MAX_SIGNED_INDEX_JSON_BYTES {
+        return .Err("signed index json is too large")
+    }
+    if !json_top_keys_ok(text, ["version", "alg", "payload", "signature"]) {
+        return .Err("signed index json has unknown top-level fields")
+    }
+    let parsed = try std.json.decode<PersistedSigned>(text)
+    if parsed is .Err(_) { return .Err("signed index json is malformed") }
+    let envelope = match parsed {
+        .Ok(v) => v,
+        .Err(_) => PersistedSigned { version: 0, alg: "", payload: "", signature: "" },
+    }
+    if envelope.version != 1 || envelope.alg != "hmac-sha256" {
+        return .Err("unsupported signed index envelope")
+    }
+    if envelope.payload.len() > MAX_INDEX_JSON_BYTES {
+        return .Err("signed index payload is too large")
+    }
+    if !is_lower_hex(envelope.signature, 64) {
+        return .Err("signed index signature is malformed")
+    }
+    let expected = signed_mac_hex(key, envelope.payload)
+    if !std.crypto.ct_eq(std.bytes.of_str(envelope.signature),
+        std.bytes.of_str(expected)) {
+        return .Err("signed index signature mismatch")
+    }
+    Index.from_json_strict(envelope.payload)
+}
+
+// Atomic signed save / bounded signed load, mirroring save/load.
+pub fn Index.save_signed(idx: Index, path: str, key: Vec<u8>) -> Result<bool, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = match idx.to_json_signed(key) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    .Ok(true)
+}
+
+pub fn Index.load_signed(path: str, key: Vec<u8>) -> Result<Index, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SIGNED_INDEX_JSON_BYTES)?
+    Index.from_json_signed(bytes.to_str()?, key)
 }

@@ -29,10 +29,30 @@ cd examples && blood run
 blood test
 ```
 
-To use the package from another Blood program, vendor this directory
-and add it as a path dependency in `package.blood`, granting the
-capabilities your program uses (`.Fs` for `save`/`load`, `.Stdio` and
-`.Clock` only for the example entry point).
+No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+
+```blood
+Dep { name: "bloodstack_search", source: .Path { path: "../bloodstack-search" }, caps: [] }
+```
+
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-search` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-search"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-search/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
+The package itself declares no capabilities; your root program grants what it uses (`.Fs` for `save`/`load`, `.Stdio` and `.Clock` only for the example entry point).
 
 ## Documents and fields
 
@@ -44,20 +64,72 @@ length normalization matches the frequencies it normalizes.
 Field names may repeat to carry several values (tags, categories).
 Field values are searchable text and also the values filters and
 facets work on. Adding a document whose id already exists replaces
-it; `remove(id)` rebuilds the postings from the remaining documents,
-which keeps every statistic exact. An empty id is an error and leaves
-the index unchanged.
+it; `remove(id)` is incremental — each document records where its
+postings sit, so removal swap-removes exactly those postings, drops
+terms whose document frequency reaches zero, and frees the document
+slot for reuse. Its cost is proportional to the removed document,
+not the corpus, and every statistic stays exact (an incrementally
+maintained index is test-verified identical to a fresh build of the
+same documents, scores included).
+
+Documents are validated before any mutation, so a rejected add —
+including a rejected replacement — leaves the index unchanged, and
+`add_all` is atomic (a failing batch changes nothing; duplicate ids
+in a batch keep last-wins replace semantics). Ids must be non-empty
+with no leading/trailing whitespace or control characters (max 256
+bytes); field names must be non-empty and field values non-blank,
+and neither ids, names, nor values may carry leading/trailing
+whitespace (a tenant value of `"a "` must not be a lookalike
+tenant distinct from `"a"`). Ids and field names reject control
+(including C1), invisible format characters (bidi controls,
+zero-width, tags, variation selectors), and U+FFFD (what a lone
+surrogate in crafted JSON decodes to), which would otherwise mint
+visually identical or silently renamed duplicates.
+Size caps (`MAX_DOCS` 100,000, `MAX_DOCUMENT_BYTES` 1 MiB,
+`MAX_FIELDS_PER_DOCUMENT` 64, and per-part caps) are public constants;
+`validate_document` exposes the same check.
 
 ## Tokenizer
 
-`tokenize` lowercases ASCII letters and splits on anything that is not
-a letter, digit, or non-ASCII byte. Non-ASCII text stays in tokens
-byte for byte, so UTF-8 words index and search as whole tokens; case
-folding is ASCII-only. A small English stopword list (`the`, `and`,
-`of`, …) is dropped from documents and queries by default;
-`Index.with_params(k1, b, false)` keeps every token. No stemming is
-applied: `rank` and `ranking` are different terms until prefix
-expansion connects them.
+`tokenize` case-folds a bounded set of scripts (ASCII, Latin-1,
+Latin Extended-A/B and Additional, Greek and Greek Extended,
+Cyrillic and supplements, Armenian, Georgian, Cherokee small
+letters, fullwidth forms, mathematical alphanumeric styles
+(`𝐬𝐞𝐚𝐫𝐜𝐡` → `search`), letterlike symbols, and specials such as
+`ß` → `ss`, `İ` → `i`, final sigma, and ligatures; `fold_case`
+exposes that folding and also composes decomposed sequences, so
+composed and decomposed field values compare equal, including
+multi-mark Vietnamese sequences), folds Latin-1, Latin
+Extended-A/Additional, and Greek tonos letters to their base
+(`café` → `cafe`, `Łódź` → `lodz`, `tiếng` → `tieng`,
+`άλφα` → `αλφα`), drops combining diacritics, Hebrew/Arabic-style
+vowel points, and every format character (zero-width, bidi
+controls including RTL override, word joiner, soft hyphen,
+variation selectors, tag characters) inside tokens — so composed,
+decomposed, and invisibly disguised spellings are one term — and
+splits on anything that is not a letter or digit, including
+non-ASCII punctuation, symbols, and emoji/ZWJ sequences
+(`hello—world` and `hello👩‍💻world` are two terms). Combining marks
+that carry vowels in Indic/Thai/Tibetan/Myanmar/Khmer scripts are
+kept, not dropped. Scripts outside the fold table stay in tokens byte for
+byte, identically in documents and queries, so matching there is
+exact rather than approximate; there is no CJK segmentation.
+Tokens truncate at `MAX_TOKEN_BYTES` (128) output bytes,
+identically for documents and queries; truncation is a true
+prefix of the folded form — bytes after a codepoint that does
+not fit never splice into the remaining space. Fuzzy expansion
+and `edit_distance` count codepoints, not bytes, so one
+substituted Greek or Cyrillic letter is one edit. `edit_distance`
+itself is exact and quadratic with no input bound; for untrusted
+strings use `edit_distance_bounded(a, b, cap)`, which returns
+`.Some(distance)` only when both inputs fit
+`MAX_EDIT_DISTANCE_INPUT_BYTES` (1024) and the distance is at most
+`cap`, and `.None` otherwise, refusing oversized input before any
+table is built. A small English
+stopword list (`the`, `and`, `of`, …) is dropped from documents and
+queries by default; `Index.with_params(k1, b, false)` keeps every
+token. No stemming is applied: `rank` and `ranking` are different
+terms until prefix expansion connects them.
 
 ## Ranking
 
@@ -69,9 +141,14 @@ score = Σ weight · idf · tf · (k1 + 1) / (tf + k1 · (1 - b + b · dl / avgd
 ```
 
 Defaults are `k1 = 1.2` and `b = 0.75`; both are settable per index
-through `Index.with_params`. Hits order by score descending, then id
-ascending, so equal scores page deterministically. Each hit reports
-the index terms that matched it.
+through `Index.with_params` (invalid values — NaN, infinite, `k1`
+outside (0, 10], `b` outside [0, 1] — fall back to defaults;
+`Index.try_with_params` rejects them instead). Search always uses
+the validated effective parameters (`k1_value()` / `b_value()` /
+`stopwords_enabled()`), so mutating the public fields afterwards
+cannot poison scores or desync stopwords from the postings. Hits
+order by score descending, then id ascending, so equal scores page
+deterministically. Each hit reports the index terms that matched it.
 
 ## Queries
 
@@ -79,38 +156,151 @@ the index terms that matched it.
 
 | Call | Effect |
 | --- | --- |
-| `.limit(n)` / `.offset(n)` | Page through hits (default limit 10; limit 0 returns counts and facets only). `total` always reports the full match count. |
+| `.limit(n)` / `.offset(n)` | Page through hits (default limit 10, clamped to `MAX_LIMIT` 1000; limit 0 returns counts and facets only). `total` always reports the full match count. |
 | `.require_all(true)` | Every query term must match; otherwise any term ranks a document. |
-| `.prefix(true)` | Terms of 2+ characters also match vocabulary terms they prefix, at weight 0.75, capped at 32 expansions per term. |
-| `.fuzzy(n)` | Terms also match vocabulary within edit distance `n`, at weight `1 / (1 + distance)`, capped at 32 expansions per term. |
-| `.filter(name, value)` | Exact field/value match; several filters combine with AND. Names and values compare case-insensitively for ASCII. |
-| `.facet(name)` | Count values of `name` over the full matched set, before limit and offset. |
+| `.prefix(true)` | Terms of 2+ characters also match vocabulary terms they prefix, at weight 0.75, capped at the 32 highest-df expansions per term (ties lexicographic), so one-document terms cannot crowd out a frequent term. |
+| `.fuzzy(n)` | Terms also match vocabulary within edit distance `n` (clamped to `MAX_FUZZY` 2), at weight `1 / (1 + distance)`, capped at 32 expansions per term ranked by coverage `df/(1+distance)`. |
+| `.filter(name, value)` | Exact field/value match; several filters combine with AND. Names and values compare case-folded (`fold_case`): accents and format characters must match exactly, only case and composed/decomposed spelling may differ (`CAFÉ` = `café` = `cafe` + combining acute, `STRASSE` = `straße`, but `cafe` ≠ `café`). |
+| `.facet(name)` | Count documents per value of `name` over the full matched set, before limit and offset. Fields deduplicate and values group case-folded (first-seen casing is shown); a value repeated in one document counts once. The returned list is truncated to `MAX_FACET_VALUES` (1000) after sorting by count descending, then field/value ascending. |
 
 An empty query (or one made only of stopwords) browses: every
 document passing the filters, score 0, in id order — the natural way
 to drive facet-only navigation.
 
+Compute is quota-bounded for untrusted input: query bytes/terms,
+filters, facet fields, limit, and fuzzy distance are capped by the
+public `MAX_*` constants. Plain `search` clamps deterministically —
+only the first `MAX_FACET_FIELDS` facet fields are examined,
+however the `Query` was built — with one fail-closed exception:
+more than `MAX_FILTERS` filters returns an empty result, because
+examining only the first `MAX_FILTERS` would silently drop a
+restrictive filter and broaden the query (an ACL filter appended
+after attacker-supplied ones must never vanish; the `.filter`
+builder records overflow with an invalid marker filter instead of
+dropping it). An invalid filter likewise fails closed rather than
+being ignored. `search_checked`, `search_scoped_checked`, and
+`validate_query` reject over-limit input (including distinct-term
+count) with an error instead. There is no query language:
+text is tokenized (`tenant:b`, `OR`, `secr*`, `-secret` are literal
+terms, never operators) and filters are structured exact matches,
+so there is nothing to inject into. Expansion work is bounded by
+construction: at most `MAX_QUERY_TERMS` × (1 + 32 prefix + 32
+fuzzy) expansion terms per query, each scanning its own posting
+list; a vocabulary term reached from several query terms (exact
+for one, prefix/fuzzy for another) scores once, at the highest
+weight any query term gave it, so overlapping expansions cannot
+multiply one term's contribution — while `require_all` still
+credits every query term whose expansion set contains it.
+Scoring arrays are candidate-sparse —
+a query allocates and scans in proportion to the posting lists it
+touches, never the document-slot count (tombstones included) — and
+matched terms are rebuilt for the returned page only, so
+expansion-heavy queries are not quadratic in matched terms.
+
+The vocabulary lives in a byte trie (children sorted, each node
+carrying the largest document frequency in its subtree), so no
+expansion ever scans the vocabulary: prefix expansion and
+suggestions walk the prefix subtree retaining a bounded df-ranked
+top-k and prune subtrees whose maximum df cannot displace the
+worst retained entry; fuzzy expansion runs the Levenshtein row
+down the trie and prunes branches whose row minimum exceeds the
+edit cap or whose best reachable coverage score cannot enter the
+top-32. Work is therefore proportional to the matches under the
+prefix / in the edit neighborhood in the worst case — exact df
+ranking cannot promise less without a per-node top-k cache — and
+typically far less once frequent terms fill the cap. Scoped
+counts and scoped scoring walk the smaller of the candidate
+term's posting list and the scope itself (binary-searching each
+member's terms when the scope is smaller), so another tenant's
+share of a posting list never sets this tenant's query cost;
+other tenants' documents are never scanned or re-folded.
+
+The index has no authorization of its own. For multi-tenant data use
+`idx.search_scoped(field("tenant", id), query)`,
+`idx.suggest_scoped(field("tenant", id), prefix, limit)`,
+`idx.document_frequency_scoped(field("tenant", id), term)`,
+`idx.doc_count_scoped(...)`, and `idx.avg_doc_len_scoped(...)`: the
+scope filter is forced ahead of the query's own filters and cannot
+be removed by it, so browsing, facets, hits, suggestions, and
+prefix/fuzzy expansion stay inside the tenant — expansion caps are
+spent on in-scope terms only, so another tenant's vocabulary cannot
+crowd a scoped search out of its own documents or be probed by that
+crowding, faceting on the scope field itself is suppressed, and
+a query filter on the scope field naming any other value fails
+closed, so multi-valued documents cannot reveal their other
+scope values through either path (an invalid scope returns
+nothing). BM25 statistics are scoped too:
+document count, document frequencies, and average length are
+computed inside the scope only (maintained incrementally per
+field value), so scoped scores, ranking, totals, facets, and
+suggestions are exactly what an index of that tenant alone would
+produce — another tenant's corpus cannot move them or be probed
+through them. One honest limit remains: exact scoped
+expansion/suggestion may still have to walk past other tenants'
+terms in the prefix or edit neighborhood (trie nodes only — the
+per-term count/scoring cost follows the smaller side, above), so
+its cost is not fully isolated. `document_frequency`, `doc_count`, `term_count`, and
+`avg_doc_len` are global statistics — never expose them to a
+tenant; use the `_scoped` forms. For hard cost isolation, use
+one index per tenant. Do not index secret fields — field values
+are searchable and facetable.
+
 `idx.suggest(prefix, limit)` returns vocabulary terms with that
-prefix, most frequent first, for search-as-you-type completion.
-`idx.document_frequency(term)`, `doc_count()`, `term_count()`, and
-`avg_doc_len()` expose the index statistics.
+prefix, most frequent first (limit clamped to `MAX_SUGGEST_LIMIT`),
+for search-as-you-type completion. `idx.document_frequency(term)`,
+`doc_count()`, `term_count()`, and `avg_doc_len()` expose the index
+statistics.
 
 ## Persistence
 
 `idx.to_json()` / `Index.from_json(text)` and the file forms
 `idx.save(path)` / `Index.load(path)` store the documents plus the
-ranking parameters (`k1`, `b`, stopwords) under a format version.
-Loading rebuilds the postings from the documents, so a stored file
-can never disagree with the index built from it, and scores after a
-round trip are identical. Malformed JSON, an unknown format version,
-out-of-range parameters, empty ids, and duplicate ids are errors,
-never silent defaults.
+ranking parameters (`k1`, `b`, stopwords) under format version 2,
+with a BLAKE3 checksum over the canonical payload. Loading rebuilds
+the postings from the documents, so a stored file can never disagree
+with the index built from it, and scores after a round trip are
+identical. Malformed JSON, an unknown format version, a checksum
+mismatch, out-of-range parameters, invalid/duplicate ids, and input
+over `MAX_INDEX_JSON_BYTES` (64 MiB) are errors, never silent
+defaults. `save` writes atomically (a crash cannot truncate a good
+index) and `load` reads with the same byte bound. Unknown
+top-level fields are rejected in every load form — the checksum
+covers the canonical payload, so a field outside it must not ride
+along unexamined. Legacy version 1 files without a checksum are
+refused by `from_json`/`load` (and the `from_json_strict` /
+`load_strict` aliases), so stripping the checksum and renumbering
+the version cannot downgrade a default caller; they load only
+through the explicit migration opt-in `Index.from_json_legacy` /
+`Index.load_legacy`, under the same validation (duplicate/
+spoof-format ids, oversized documents, and aggregate size are
+rejected before anything is indexed) — never use the legacy forms
+on untrusted files. The document-count bound is checked after
+JSON decoding, so the 64 MiB input bound is what limits decode
+expansion of a crafted file. The
+checksum detects corruption and casual tampering, not a determined
+rewrite: anyone who can edit the file can recompute it. When the
+file crosses a trust boundary, opt in to signed persistence —
+`idx.to_json_signed(key)` / `Index.from_json_signed(text, key)`
+(and `save_signed` / `load_signed`) wrap the exact v2 payload in
+an HMAC-SHA256 envelope under a caller-supplied key of at least
+`MIN_SIGNING_KEY_BYTES` (32) bytes of CSPRNG material.
+Verification pins the envelope version and algorithm, compares
+the MAC in constant time before parsing, and then loads through
+the strict path, so a payload rewritten with a fresh checksum,
+a wrong key, or a legacy v1 payload inside the envelope is
+refused. HMAC is symmetric — every verifier can also sign — so
+keep the key in a secret store and do not reuse it elsewhere.
+Either way the file contains every document in full, so treat it
+as sensitive data.
 
 ## Benchmark
 
 `naive_search(docs, text, limit)` ships as the baseline: it scans and
 re-tokenizes every document on each call, counts only the query
-terms, and scores with the identical BM25 formula and weights. The
+terms, and scores with the identical BM25 formula and weights.
+Documents the index would reject are skipped and duplicate ids
+keep the last version, so the baseline never returns hits the
+index could not contain. The
 benchmark builds a deterministic corpus (fixed 41-word vocabulary,
 seeded generator, 64 tokens per document) and runs the same 8
 two-to-three-term queries through both paths, then checks that their
@@ -147,14 +337,39 @@ Read the numbers with their context:
   query cost following postings length instead of corpus size — is
   the point.
 
+A second benchmark covers the vocabulary-scale costs:
+
+```bash
+blood run --release -- bench-vocab
+```
+
+It builds 201 documents with 80,004 distinct terms (200 documents of
+400 unique terms each sharing one common term, plus a rare
+`zzrare…` neighborhood), then runs 200 rounds of
+suggest + prefix search + fuzzy search against that rare
+neighborhood and 200 remove/re-add cycles of one 400-term document.
+Measured on the same shared development machine (two runs;
+timings move with machine load): build 0.77–1.16 s including
+corpus string generation, the 800 expansion operations 14–32 ms
+total, and the 200 remove/re-add cycles 0.89–1.41 s. The shape is the point: expansion cost
+follows the trie neighborhood and removal cost follows the
+document, where the pre-trie design scanned all 80k vocabulary
+terms per expansion and rebuilt all 201 documents per removal.
+The test suite carries the same scenario as a perf test with
+generous absolute bounds, so a regression to vocabulary/corpus
+scans fails tests rather than merely slowing a benchmark.
+
 ## Scope
 
 The index is an in-memory structure for one process: documents are
-held whole, removal rebuilds postings in time linear in the corpus,
-and persistence is a single JSON document rather than an incremental
+held whole, removal and replacement are incremental (proportional
+to the document, with slot and trie-node reuse under churn), and
+persistence is a single JSON document rather than an incremental
 on-disk format. That fits catalogs, documentation sets, and embedded
 search up to the size where holding the corpus in memory stops being
-reasonable.
+reasonable. The `MAX_*` quotas bound untrusted documents and queries
+within that model; they are not a substitute for per-tenant indexes
+or `search_scoped` where tenants must not see each other's data.
 
 ## License
 
