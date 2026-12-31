@@ -213,7 +213,19 @@ counts and scoped scoring walk the smaller of the candidate
 term's posting list and the scope itself (binary-searching each
 member's terms when the scope is smaller), so another tenant's
 share of a posting list never sets this tenant's query cost;
-other tenants' documents are never scanned or re-folded.
+other tenants' documents are never scanned or re-folded. A scoped
+trie walk also carries a work budget of the scope's own term
+entries plus slack: past it, expansion recomputes exactly from
+the scope's own terms instead of walking further through other
+tenants' prefix/edit neighbourhood, so a flooded neighbourhood
+cannot set a scoped query's cost beyond roughly the scope's own
+corpus size. That bound holds for the whole query, not per term:
+the fallback snapshot of the scope's distinct terms is built at
+most once per search and shared by all `MAX_QUERY_TERMS` terms in
+both prefix and fuzzy modes (fuzzy fallback walks a trie over the
+snapshot), and after the first budget abort later expansions skip
+the shared-trie walk entirely instead of each paying a fresh
+flooded walk plus a fresh fallback recompute.
 
 The index has no authorization of its own. For multi-tenant data use
 `idx.search_scoped(field("tenant", id), query)`,
@@ -263,8 +275,9 @@ identical. Malformed JSON, an unknown format version, a checksum
 mismatch, out-of-range parameters, invalid/duplicate ids, and input
 over `MAX_INDEX_JSON_BYTES` (64 MiB) are errors, never silent
 defaults. `save` writes atomically (a crash cannot truncate a good
-index) and `load` reads with the same byte bound. Unknown
-top-level fields are rejected in every load form — the checksum
+index) and `load` reads with the same byte bound. Unknown or
+duplicate fields at any level (top, document, or field object)
+and escaped keys are rejected in every load form — the checksum
 covers the canonical payload, so a field outside it must not ride
 along unexamined. Legacy version 1 files without a checksum are
 refused by `from_json`/`load` (and the `from_json_strict` /
@@ -310,8 +323,9 @@ top-10 hits agree.
 blood run --release -- bench
 ```
 
-Measured on this development machine (shared, so timings move between
-runs; two consecutive release runs):
+Preliminary, single shared development machine (timings move between
+runs; two consecutive release runs, no median or second-machine
+reproduction — do not quote as a headline figure):
 
 | Run | Index build | Indexed, 200 queries | Naive scan, 200 queries | Ratio |
 | --- | ---: | ---: | ---: | ---: |
@@ -348,8 +362,8 @@ It builds 201 documents with 80,004 distinct terms (200 documents of
 `zzrare…` neighborhood), then runs 200 rounds of
 suggest + prefix search + fuzzy search against that rare
 neighborhood and 200 remove/re-add cycles of one 400-term document.
-Measured on the same shared development machine (two runs;
-timings move with machine load): build 0.77–1.16 s including
+Preliminary, same shared development machine (two runs;
+timings move with machine load; not a headline figure): build 0.77–1.16 s including
 corpus string generation, the 800 expansion operations 14–32 ms
 total, and the 200 remove/re-add cycles 0.89–1.41 s. The shape is the point: expansion cost
 follows the trie neighborhood and removal cost follows the

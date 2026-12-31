@@ -41,6 +41,16 @@ namespace bloodstack_search
 // are spent by relevance/coverage (prefix by document frequency,
 // fuzzy by df/(1+distance)), not lexicographic position, so a
 // flood of low-frequency terms cannot crowd out a frequent one.
+// Scoped trie walks carry a work budget of the scope's own term
+// entries and fall back to the scope's own terms past it, so a
+// flood of high-frequency terms in another tenant's prefix/edit
+// neighbourhood cannot set a scoped query's cost. The fallback
+// snapshot (distinct scope terms, sorted, plus a lazily built
+// trie over them) is built at most once per search and shared
+// by all MAX_QUERY_TERMS terms in both prefix and fuzzy modes,
+// and after the first budget abort later expansions skip the
+// shared-trie walk entirely, so the flood cannot multiply that
+// cost by the query-term cap either.
 //
 // The vocabulary also lives in a byte trie (children sorted, each node
 // carrying the largest document frequency in its subtree), so prefix
@@ -960,6 +970,9 @@ fn token_cp(cp: u64) -> u64 {
 // output bytes (whole UTF-8 sequences only), bounding vocabulary
 // entry size; documents and queries truncate identically. No
 // stemming or CJK segmentation is applied.
+// A token buffer that fails UTF-8 decoding is dropped, never
+// pushed as an empty token: an empty term would pollute the
+// vocabulary, postings, and query terms (fail closed).
 pub fn tokenize(text: str) -> Vec<str> {
     let out = Vec.new<str>()
     let buf = std.bytes.Bytes.new()
@@ -980,7 +993,7 @@ pub fn tokenize(text: str) -> Vec<str> {
             }
             i = i + 1
         } else if b < 128 {
-            if !buf.is_empty() { out.push(buf.to_str() ?? ""); buf.clear() }
+            if !buf.is_empty() { try { out.push(buf.to_str()?) } catch { std.Malformed { .. } => {} }; buf.clear() }
             truncated = false
             i = i + 1
         } else {
@@ -993,7 +1006,7 @@ pub fn tokenize(text: str) -> Vec<str> {
             let folded = fold_cp(cp)
             if is_separator_cp(cp)
                 && !(folded.0 >= 97 && folded.0 <= 122 && folded.0 != cp) {
-                if !buf.is_empty() { out.push(buf.to_str() ?? ""); buf.clear() }
+                if !buf.is_empty() { try { out.push(buf.to_str()?) } catch { std.Malformed { .. } => {} }; buf.clear() }
                 truncated = false
                 continue
             }
@@ -1010,7 +1023,7 @@ pub fn tokenize(text: str) -> Vec<str> {
             }
         }
     }
-    if !buf.is_empty() { out.push(buf.to_str() ?? "") }
+    if !buf.is_empty() { try { out.push(buf.to_str()?) } catch { std.Malformed { .. } => {} } }
     out
 }
 
@@ -1102,18 +1115,26 @@ fn edit_distance_capped_cps(a: Vec<u64>, b: Vec<u64>, cap: u64) -> u64 {
     let m = b.len()
     if n == 0 { return m }
     if m == 0 { return n }
+    // The distance is at least the length gap: refuse before any
+    // table work when the gap alone exceeds the cap.
+    let gap = if n > m { n - m } else { m - n }
+    if gap > cap { return cap + 1 }
+    // Two rows, reused: allocating a fresh row per codepoint made
+    // the scoped fuzzy fallback (one capped distance per distinct
+    // scope term per query term) allocation-bound.
     let prev = Vec.new<u64>()
+    let cur = Vec.new<u64>()
     let j: u64 = 0
     loop {
         if j > m { break }
         prev.push(j)
+        cur.push(0)
         j = j + 1
     }
     let i: u64 = 1
     loop {
         if i > n { break }
-        let cur = Vec.new<u64>()
-        cur.push(i)
+        cur[0] = i
         let row_min = i
         let k: u64 = 1
         loop {
@@ -1125,11 +1146,13 @@ fn edit_distance_capped_cps(a: Vec<u64>, b: Vec<u64>, cap: u64) -> u64 {
             let best = if del < ins { del } else { ins }
             let cell = if sub < best { sub } else { best }
             if cell < row_min { row_min = cell }
-            cur.push(cell)
+            cur[k] = cell
             k = k + 1
         }
         if row_min > cap { return cap + 1 }
+        let swap = prev
         prev = cur
+        cur = swap
         i = i + 1
     }
     prev[m]
@@ -1426,93 +1449,276 @@ fn charge_work(mut work: Vec<u64>, cost: u64) -> bool {
     true
 }
 
-// Exact scoped prefix candidates from the scope's own documents:
-// terms starting with `prefix` (excluding the exact term when
-// `exclude_exact`), ranked df-desc/term-asc, at most `cap`
-// retained — identical output to the trie walk, at cost
-// proportional to the scope's term entries.
-fn Index.scoped_prefix_candidates(idx: Index, key: str, prefix: str,
-    exclude_exact: bool, cap: u64) -> (Vec<str>, Vec<u64>) {
+// One snapshot of a scope's distinct terms with their in-scope
+// document frequencies, sorted by term, built lazily on the first
+// budget-fallback of a search and reused by every later fallback
+// in that search. Without it, a 32-term prefix+fuzzy query whose
+// walks all abort re-enumerated the scope's term entries and
+// rebuilt string-keyed distance/count maps up to 64 times (once
+// per query term per mode), so another tenant's flood multiplied
+// the victim scope's own vocabulary cost by the query-term cap
+// instead of merely switching the strategy once. An empty
+// `terms` means "not built yet" (a built snapshot of an empty
+// scope is never requested: callers return early on a zero
+// scope size).
+struct ScopeVocab {
+    terms: Vec<str>
+    dfs: Vec<u64>
+    // Lazily built trie over the snapshot terms, for fuzzy
+    // fallbacks in multi-term searches: walking it prunes by
+    // edit row exactly like the shared-trie walk, so each query
+    // term pays its scope edit neighbourhood, not a distance
+    // table against every distinct scope term. Empty until built.
+    trie: Vec<TrieNode>
+    // A trie walk in this search already spent its budget and
+    // aborted: later expansions skip the shared-trie walk and
+    // recompute from the snapshot directly (exact either way),
+    // so flooded-walk work is bounded by the first aborting
+    // walks of the search, not reset per query term per mode
+    // (up to 64 budgets for a 32-term prefix+fuzzy query).
+    aborted: bool
+}
+
+fn empty_vocab() -> ScopeVocab {
+    ScopeVocab {
+        terms: Vec.new<str>(),
+        dfs: Vec.new<u64>(),
+        trie: Vec.new<TrieNode>(),
+        aborted: false,
+    }
+}
+
+fn Index.scope_vocab(idx: Index, key: str) -> ScopeVocab {
     let counts = Map.new<str, u64>()
     let view = idx.scope_members.get_view(key)
     if view is .Some(members) {
         for slot in members.items_view() {
             if !idx.alive[slot] { continue }
             for entry in idx.doc_terms[slot] {
-                if entry.term.starts_with(prefix)
-                    && !(exclude_exact && entry.term == prefix) {
-                    let seen = counts.lookup(entry.term) ?? 0
-                    counts.insert(entry.term.clone(), seen + 1)
-                }
+                // Increment in place; cloning the key into the
+                // map for every term entry (not just every
+                // distinct term) made snapshot building
+                // allocation-bound on large scopes.
+                let existed = counts.modify(entry.term, { mut count =>
+                    count = count + 1
+                })
+                if !existed { counts.insert(entry.term.clone(), 1) }
             }
         }
     }
-    let terms = Vec.new<str>()
-    let dfs = Vec.new<u64>()
+    let raw_terms = Vec.new<str>()
+    let raw_dfs = Vec.new<u64>()
     counts.for_each({ term, df =>
-        terms.push(term.clone())
-        dfs.push(df)
+        raw_terms.push(term.clone())
+        raw_dfs.push(df)
     })
-    let best_terms = Vec.new<str>()
-    let best_df = Vec.new<u64>()
+    let order = Vec.new<u64>()
     let i: u64 = 0
     loop {
-        if i >= terms.len() { break }
-        suggest_candidate(mut best_terms, mut best_df, terms[i], dfs[i], cap)
+        if i >= raw_terms.len() { break }
+        order.push(i)
+        i = i + 1
+    }
+    order.sort_by({ x, y =>
+        if raw_terms[x] < raw_terms[y] { return .Less }
+        if raw_terms[x] > raw_terms[y] { return .Greater }
+        .Equal
+    })
+    let terms = Vec.new<str>()
+    let dfs = Vec.new<u64>()
+    for at in order {
+        terms.push(raw_terms[at].clone())
+        dfs.push(raw_dfs[at])
+    }
+    ScopeVocab {
+        terms: terms,
+        dfs: dfs,
+        trie: Vec.new<TrieNode>(),
+        aborted: false,
+    }
+}
+
+fn Index.ensure_vocab(idx: Index, key: str, mut vocab: ScopeVocab) {
+    if vocab.terms.is_empty() {
+        let built = idx.scope_vocab(key)
+        vocab.terms = built.terms
+        vocab.dfs = built.dfs
+    }
+}
+
+// Exact scoped prefix candidates from the scope snapshot: the
+// matching range is found by binary search over the sorted
+// distinct terms, so only terms actually carrying the prefix are
+// examined (excluding the exact term when `exclude_exact`),
+// ranked df-desc/term-asc, at most `cap` retained — identical
+// output to the trie walk.
+fn scoped_prefix_candidates(vocab: ScopeVocab, prefix: str,
+    exclude_exact: bool, cap: u64) -> (Vec<str>, Vec<u64>) {
+    let lo: u64 = 0
+    let hi = vocab.terms.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        if vocab.terms[mid] < prefix { lo = mid + 1 } else { hi = mid }
+    }
+    let best_terms = Vec.new<str>()
+    let best_df = Vec.new<u64>()
+    let i = lo
+    loop {
+        if i >= vocab.terms.len() { break }
+        if !vocab.terms[i].starts_with(prefix) { break }
+        if !(exclude_exact && vocab.terms[i] == prefix) {
+            suggest_candidate(mut best_terms, mut best_df,
+                vocab.terms[i], vocab.dfs[i], cap)
+        }
         i = i + 1
     }
     (best_terms, best_df)
 }
 
-// Exact scoped fuzzy candidates from the scope's own documents:
-// terms at edit distance 1..=cap from the query codepoints,
-// ranked by coverage like the trie walk. Distances are computed
-// once per distinct scope term (rejected terms are remembered),
-// so cost follows the scope's term entries, not the shared
-// edit neighbourhood.
-fn Index.scoped_fuzzy_candidates(idx: Index, key: str,
-    term_cps: Vec<u64>, cap: u64) -> (Vec<str>, Vec<u64>, Vec<u64>) {
-    let distances = Map.new<str, u64>()
-    let counts = Map.new<str, u64>()
-    let view = idx.scope_members.get_view(key)
-    if view is .Some(members) {
-        for slot in members.items_view() {
-            if !idx.alive[slot] { continue }
-            for entry in idx.doc_terms[slot] {
-                let known = distances.lookup(entry.term)
-                if known is .None {
-                    let dist = edit_distance_capped_cps(term_cps,
-                        codepoints(entry.term), cap)
-                    distances.insert(entry.term.clone(), dist)
-                    if dist >= 1 && dist <= cap {
-                        counts.insert(entry.term.clone(), 1)
-                    }
-                } else {
-                    let dist = known ?? 0
-                    if dist >= 1 && dist <= cap {
-                        let seen = counts.lookup(entry.term) ?? 0
-                        counts.insert(entry.term.clone(), seen + 1)
-                    }
-                }
+// Build the snapshot trie. Terms are inserted in sorted order,
+// so each node's children are created in ascending byte order
+// and stay sorted without insertion shuffling.
+fn build_vocab_trie(mut vocab: ScopeVocab) {
+    vocab.trie = Vec.new<TrieNode>()
+    vocab.trie.push(trie_node())
+    let t: u64 = 0
+    loop {
+        if t >= vocab.terms.len() { break }
+        let term = vocab.terms[t]
+        let df = vocab.dfs[t]
+        let node: u64 = 0
+        if vocab.trie[node].max_df < df { vocab.trie[node].max_df = df }
+        let i: u64 = 0
+        loop {
+            if i >= term.len() { break }
+            let byte = term.byte(i)
+            let lo: u64 = 0
+            let hi = vocab.trie[node].children.len()
+            let found_at: u64 = 0
+            let found = false
+            loop {
+                if lo >= hi { break }
+                let mid = lo + (hi - lo) / 2
+                let edge = vocab.trie[node].children[mid]
+                if edge.byte == byte { found = true; found_at = edge.node; break }
+                if edge.byte < byte { lo = mid + 1 } else { hi = mid }
+            }
+            if found {
+                node = found_at
+            } else {
+                let child = vocab.trie.len()
+                vocab.trie.push(trie_node())
+                vocab.trie[node].children.push(
+                    TrieEdge { byte: byte, node: child })
+                node = child
+            }
+            if vocab.trie[node].max_df < df { vocab.trie[node].max_df = df }
+            i = i + 1
+        }
+        vocab.trie[node].term = term.clone()
+        vocab.trie[node].df = df
+        t = t + 1
+    }
+}
+
+// Levenshtein walk over the snapshot trie: same row extension,
+// row-minimum pruning, and coverage bound as the shared-trie
+// fuzzy_walk, but every term reached is in scope by
+// construction, so there is no budget and no scoped recount.
+fn vocab_fuzzy_walk(vocab: ScopeVocab, node: u64, term: Vec<u64>,
+    cap: u64, row: Vec<u64>, pending: u64, acc: u64,
+    mut best_terms: Vec<str>, mut best_dist: Vec<u64>,
+    mut best_df: Vec<u64>) {
+    for edge in vocab.trie[node].children {
+        let byte = edge.byte.to_u64()
+        let next_pending = pending
+        let next_acc = acc
+        let completed: u64 = 0
+        let is_complete = false
+        if pending > 0 {
+            next_acc = acc * 64 + byte % 64
+            next_pending = pending - 1
+            if next_pending == 0 { completed = next_acc; is_complete = true }
+        } else if byte < 128 {
+            completed = byte
+            is_complete = true
+        } else if byte >= 240 {
+            next_pending = 3
+            next_acc = byte % 8
+        } else if byte >= 224 {
+            next_pending = 2
+            next_acc = byte % 16
+        } else if byte >= 192 {
+            next_pending = 1
+            next_acc = byte % 32
+        } else {
+            completed = byte
+            is_complete = true
+        }
+        let next = row.clone()
+        if is_complete {
+            next = Vec.new<u64>()
+            next.push(row[0] + 1)
+            let j: u64 = 1
+            loop {
+                if j > term.len() { break }
+                let cost: u64 = if term[j - 1] == completed { 0 } else { 1 }
+                let del = row[j] + 1
+                let ins = next[j - 1] + 1
+                let sub = row[j - 1] + cost
+                let best = if del < ins { del } else { ins }
+                next.push(if sub < best { sub } else { best })
+                j = j + 1
             }
         }
+        let row_min = next[0]
+        for cell in next { if cell < row_min { row_min = cell } }
+        if row_min > cap { continue }
+        if best_terms.len() >= MAX_EXPANSIONS {
+            let worst = MAX_EXPANSIONS - 1
+            let bound = vocab.trie[edge.node].max_df
+            if bound * (1 + best_dist[worst])
+                < best_df[worst] * (1 + row_min) { continue }
+        }
+        let child = edge.node
+        if is_complete && vocab.trie[child].df > 0 {
+            let dist = next[term.len()]
+            if dist >= 1 && dist <= cap {
+                fuzzy_candidate(mut best_terms, mut best_dist, mut best_df,
+                    vocab.trie[child].term, dist, vocab.trie[child].df)
+            }
+        }
+        vocab_fuzzy_walk(vocab, child, term, cap, next, next_pending,
+            next_acc, mut best_terms, mut best_dist, mut best_df)
     }
-    let terms = Vec.new<str>()
-    let dfs = Vec.new<u64>()
-    counts.for_each({ term, df =>
-        terms.push(term.clone())
-        dfs.push(df)
-    })
+}
+
+// Exact scoped fuzzy candidates from the scope snapshot: terms at
+// edit distance 1..=cap from the query codepoints, ranked by
+// coverage like the trie walk, over a trie built once from the
+// snapshot — cost follows the scope's own edit neighbourhood,
+// not the shared one and not the scope's distinct terms times
+// the query-term count.
+fn scoped_fuzzy_candidates(mut vocab: ScopeVocab,
+    term_cps: Vec<u64>, cap: u64) -> (Vec<str>, Vec<u64>, Vec<u64>) {
+    // Build the snapshot trie once per search and walk it per
+    // query term instead of running a distance table against
+    // every distinct scope term per query term (the 32-term
+    // flood amplification: ~100x the tenant-only cost).
+    if vocab.trie.is_empty() { build_vocab_trie(mut vocab) }
     let best_terms = Vec.new<str>()
     let best_dist = Vec.new<u64>()
     let best_df = Vec.new<u64>()
-    let i: u64 = 0
+    let row = Vec.new<u64>()
+    let j: u64 = 0
     loop {
-        if i >= terms.len() { break }
-        fuzzy_candidate(mut best_terms, mut best_dist, mut best_df,
-            terms[i], distances.lookup(terms[i]) ?? 0, dfs[i])
-        i = i + 1
+        if j > term_cps.len() { break }
+        row.push(j)
+        j = j + 1
     }
+    vocab_fuzzy_walk(vocab, 0, term_cps, cap, row, 0, 0,
+        mut best_terms, mut best_dist, mut best_df)
     (best_terms, best_dist, best_df)
 }
 
@@ -1903,7 +2109,9 @@ pub fn Index.suggest(idx: Index, prefix: str, limit: u64) -> Vec<str> {
 // scope filter, ranked by frequency within that scope. A tenant
 // cannot use suggestions as an oracle for another tenant's vocabulary,
 // and membership checks are O(1) — other tenants' field values are
-// never folded or scanned. An invalid scope yields no suggestions
+// never folded or scanned, and the walk's work budget keeps a
+// flooded prefix neighbourhood from setting the cost. An invalid
+// scope yields no suggestions
 // (fail closed).
 pub fn Index.suggest_scoped(idx: Index, scope: Field, prefix: str, limit: u64) -> Vec<str> {
     if !valid_field(scope) { return Vec.new<str>() }
@@ -1996,7 +2204,8 @@ fn Index.suggest_inner(idx: Index, prefix: str, limit: u64, scope: Option<str>) 
             mut best_terms, mut best_df) {
             return best_terms
         }
-        return idx.scoped_prefix_candidates(key, terms[0], false, cap).0
+        let vocab = idx.scope_vocab(key)
+        return scoped_prefix_candidates(vocab, terms[0], false, cap).0
     }
     let node = idx.trie_lookup(terms[0])
     if node is .None { return Vec.new<str>() }
@@ -2120,13 +2329,19 @@ fn fuzzy_candidate(mut best_terms: Vec<str>, mut best_dist: Vec<u64>,
 // cap (the row minimum bounds any completion's distance), or
 // when even the best coverage score reachable under it — subtree
 // max_df at the row-minimum distance — is strictly below the
-// worst retained score. Work follows the edit neighborhood of
-// the term in the trie, never the whole vocabulary.
+// worst retained score (scoped df also never exceeds the scope
+// size, which tightens that bound). Work follows the edit
+// neighborhood of the term in the trie, never the whole
+// vocabulary; a scoped walk additionally carries the scoped_work
+// budget and returns false past it, so the caller can recompute
+// from the scope's own terms instead of paying for a flooded
+// edit neighbourhood.
 fn Index.fuzzy_walk(idx: Index, node: u64, term: Vec<u64>, cap: u64, row: Vec<u64>,
     pending: u64, acc: u64,
-    scope: Option<str>,
-    mut best_terms: Vec<str>, mut best_dist: Vec<u64>, mut best_df: Vec<u64>) {
+    scope: Option<str>, scope_size: u64, mut work: Vec<u64>,
+    mut best_terms: Vec<str>, mut best_dist: Vec<u64>, mut best_df: Vec<u64>) -> bool {
     for edge in idx.trie[node].children {
+        if !charge_work(mut work, term.len() + 1) { return false }
         let byte = edge.byte.to_u64()
         let next_pending = pending
         let next_acc = acc
@@ -2176,7 +2391,9 @@ fn Index.fuzzy_walk(idx: Index, node: u64, term: Vec<u64>, cap: u64, row: Vec<u6
         if row_min > cap { continue }
         if best_terms.len() >= MAX_EXPANSIONS {
             let worst = MAX_EXPANSIONS - 1
-            if idx.trie[edge.node].max_df * (1 + best_dist[worst])
+            let bound = idx.trie[edge.node].max_df
+            if scope is .Some(_) && scope_size < bound { bound = scope_size }
+            if bound * (1 + best_dist[worst])
                 < best_df[worst] * (1 + row_min) { continue }
         }
         let child = edge.node
@@ -2184,20 +2401,32 @@ fn Index.fuzzy_walk(idx: Index, node: u64, term: Vec<u64>, cap: u64, row: Vec<u6
             let dist = next[term.len()]
             if dist >= 1 && dist <= cap {
                 let df = idx.trie[child].df
-                if scope is .Some(key) { df = idx.scoped_df(key, idx.trie[child].term) }
+                if scope is .Some(key) {
+                    let charge = if scope_size < df { scope_size } else { df }
+                    if !charge_work(mut work, charge) { return false }
+                    df = idx.scoped_df(key, idx.trie[child].term)
+                }
                 if df > 0 {
                     fuzzy_candidate(mut best_terms, mut best_dist, mut best_df,
                         idx.trie[child].term, dist, df)
                 }
             }
         }
-        idx.fuzzy_walk(child, term, cap, next, next_pending, next_acc, scope,
-            mut best_terms, mut best_dist, mut best_df)
+        if !idx.fuzzy_walk(child, term, cap, next, next_pending, next_acc, scope,
+            scope_size, mut work,
+            mut best_terms, mut best_dist, mut best_df) { return false }
     }
+    true
 }
 
-fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>) -> Vec<Expansion> {
+fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>,
+    mut vocab: ScopeVocab) -> Vec<Expansion> {
     let out = Vec.new<Expansion>()
+    let scope_size: u64 = 0
+    if scope is .Some(key) {
+        scope_size = idx.scope_stats(key).0
+        if scope_size == 0 { return out }
+    }
     if idx.postings.contains(term) {
         let df: u64 = 0
         if scope is .Some(key) {
@@ -2210,12 +2439,41 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>) -> Vec<Expa
             out.push(Expansion { term: term.clone(), weight: 1.0, df: df })
         }
     }
-    if q.prefix && term.len() >= 2 {
+    if q.prefix && term.len() >= 2 && vocab.aborted {
+        if scope is .Some(key) {
+            idx.ensure_vocab(key, mut vocab)
+            let scoped = scoped_prefix_candidates(vocab, term,
+                true, MAX_EXPANSIONS)
+            let i: u64 = 0
+            loop {
+                if i >= scoped.0.len() { break }
+                out.push(Expansion {
+                    term: scoped.0[i].clone(), weight: 0.75, df: scoped.1[i],
+                })
+                i = i + 1
+            }
+        }
+    } else if q.prefix && term.len() >= 2 {
         let node = idx.trie_lookup(term)
         if node is .Some(at) {
             let found = Vec.new<str>()
             let found_df = Vec.new<u64>()
-            idx.prefix_walk(at, term, scope, mut found, mut found_df)
+            let work = Vec.new<u64>()
+            if scope is .Some(key) { work = idx.scoped_work(key) }
+            if !idx.prefix_walk(at, term, scope, scope_size, mut work,
+                mut found, mut found_df) {
+                // Budget spent walking other tenants' terms:
+                // recompute exactly from the scope's own terms,
+                // and do not pay another flooded walk this search.
+                vocab.aborted = true
+                if scope is .Some(key) {
+                    idx.ensure_vocab(key, mut vocab)
+                    let scoped = scoped_prefix_candidates(vocab, term,
+                        true, MAX_EXPANSIONS)
+                    found = scoped.0
+                    found_df = scoped.1
+                }
+            }
             let i: u64 = 0
             loop {
                 if i >= found.len() { break }
@@ -2225,7 +2483,27 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>) -> Vec<Expa
         }
     }
     let fuzzy = if q.fuzzy > MAX_FUZZY { MAX_FUZZY } else { q.fuzzy }
-    if fuzzy > 0 {
+    if fuzzy > 0 && vocab.aborted {
+        if scope is .Some(key) {
+            idx.ensure_vocab(key, mut vocab)
+            let scoped = scoped_fuzzy_candidates(mut vocab,
+                codepoints(term), fuzzy)
+            let i: u64 = 0
+            loop {
+                if i >= scoped.0.len() { break }
+                let already = false
+                for e in out { if e.term == scoped.0[i] { already = true } }
+                if !already {
+                    out.push(Expansion {
+                        term: scoped.0[i].clone(),
+                        weight: 1.0 / (1.0 + scoped.1[i].to_f64()),
+                        df: scoped.2[i],
+                    })
+                }
+                i = i + 1
+            }
+        }
+    } else if fuzzy > 0 {
         let best_terms = Vec.new<str>()
         let best_dist = Vec.new<u64>()
         let best_df = Vec.new<u64>()
@@ -2237,8 +2515,20 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>) -> Vec<Expa
             row.push(j)
             j = j + 1
         }
-        idx.fuzzy_walk(0, term_cps, fuzzy, row, 0, 0, scope,
-            mut best_terms, mut best_dist, mut best_df)
+        let work = Vec.new<u64>()
+        if scope is .Some(key) { work = idx.scoped_work(key) }
+        if !idx.fuzzy_walk(0, term_cps, fuzzy, row, 0, 0, scope,
+            scope_size, mut work,
+            mut best_terms, mut best_dist, mut best_df) {
+            vocab.aborted = true
+            if scope is .Some(key) {
+                idx.ensure_vocab(key, mut vocab)
+                let scoped = scoped_fuzzy_candidates(mut vocab, term_cps, fuzzy)
+                best_terms = scoped.0
+                best_dist = scoped.1
+                best_df = scoped.2
+            }
+        }
         let i: u64 = 0
         loop {
             if i >= best_terms.len() { break }
@@ -2507,8 +2797,12 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>) -> SearchResul
         let best_df = Map.new<str, u64>()
         let expansion_terms = Map.new<str, u64>()
         let term_index: u64 = 0
+        // Shared by every expansion fallback in this search (see
+        // ScopeVocab): built at most once, however many of the
+        // MAX_QUERY_TERMS terms abort their trie walks.
+        let vocab = empty_vocab()
         for term in terms {
-            for expansion in idx.expand(term, q, scope_key) {
+            for expansion in idx.expand(term, q, scope_key, mut vocab) {
                 let known = best_weight.lookup(expansion.term)
                 if known is .Some(weight) {
                     if expansion.weight > weight {
@@ -2860,10 +3154,11 @@ fn naive_count(mut counts: Vec<u64>, terms: Vec<str>, tokens: Vec<str>, weight: 
 // with the same parameter/document validation; the default
 // from_json / load require the current checksummed format, so
 // stripping the checksum and renumbering the version cannot
-// downgrade a caller who never opted in. Unknown top-level fields
-// are rejected in every form: the checksum covers the canonical
-// payload, so a field outside it must not ride along unexamined
-// for some other consumer to interpret.
+// downgrade a caller who never opted in. Unknown fields at any
+// level (top, document, field object) are rejected in every
+// form: the checksum covers the canonical payload, so a field
+// outside it must not ride along unexamined for some other
+// consumer to interpret.
 
 @derive(std.Json)
 struct Persisted {
@@ -2884,74 +3179,130 @@ struct PersistedV2 {
     checksum: str
 }
 
-// True when every top-level key of the JSON object in `text` is in
-// `allowed`. The std decoder ignores unknown fields, and the v2
-// checksum is computed over the canonical re-encoding, so without
-// this an added top-level field would survive a checksum-valid
-// load unexamined. Keys must be plain (the encoder never escapes
-// them); an escaped key, an unknown key, or unbalanced structure
-// fails closed. Nested content is the decoder's and validators'
-// job; string contents (document text quoting JSON, say) are
-// skipped with escape handling, never mistaken for keys.
-fn json_top_keys_ok(text: str, allowed: Vec<str>) -> bool {
-    let depth: u64 = 0
-    let in_string = false
-    let escaped = false
-    let expect_key = false
-    let i: u64 = 0
+// Strict JSON shape check for persisted forms. The std decoder
+// ignores unknown fields, and the v2 checksum is computed over
+// the canonical re-encoding, so without this an added field at
+// ANY level (top, document, or field object) would survive a
+// checksum-valid load unexamined, riding along for some other
+// consumer to interpret. Keys must be plain (the encoder never
+// escapes them) and unique per object; an escaped, unknown, or
+// duplicate key, a container where a scalar belongs, or
+// unbalanced structure fails closed. String contents (document
+// text quoting JSON, say) are skipped with escape handling,
+// never mistaken for keys. Contexts: 0 index payload object,
+// 1 document object, 2 field object, 3 signed envelope object,
+// 4 array of documents, 5 array of fields, 6 scalar. The fixed
+// schema bounds recursion depth, and a deeply nested value under
+// a scalar key is refused at its first bracket.
+fn json_allowed_keys(ctx: u64) -> Vec<str> {
+    if ctx == 0 { return ["version", "k1", "b", "stopwords", "documents", "checksum"] }
+    if ctx == 1 { return ["id", "title", "body", "fields"] }
+    if ctx == 2 { return ["name", "value"] }
+    ["version", "alg", "payload", "signature"]
+}
+
+fn json_skip_ws(text: str, i: u64) -> u64 {
+    let at = i
     loop {
-        if i >= text.len() { break }
-        let byte = text.byte(i)
-        if in_string {
-            if escaped {
-                escaped = false
-            } else if byte == 92 {
-                escaped = true
-            } else if byte == 34 {
-                in_string = false
-            }
-            i = i + 1
-            continue
-        }
-        if byte == 34 {
-            if depth == 1 && expect_key {
-                let start = i + 1
-                let j = start
-                let closed = false
-                loop {
-                    if j >= text.len() { break }
-                    let key_byte = text.byte(j)
-                    if key_byte == 92 { return false }
-                    if key_byte == 34 { closed = true; break }
-                    j = j + 1
-                }
-                if !closed { return false }
-                if !allowed.contains(text[start..j].clone()) { return false }
-                expect_key = false
-                i = j + 1
-                continue
-            }
-            in_string = true
-            i = i + 1
-            continue
-        }
-        if byte == 123 || byte == 91 {
-            depth = depth + 1
-            if depth == 1 && byte == 123 { expect_key = true }
-            i = i + 1
-            continue
-        }
-        if byte == 125 || byte == 93 {
-            if depth == 0 { return false }
-            depth = depth - 1
-            expect_key = false
-            i = i + 1
-            continue
-        }
-        if byte == 44 && depth == 1 { expect_key = true }
-        i = i + 1
+        if at >= text.len() { break }
+        let byte = text.byte(at)
+        if byte != 32 && byte != 9 && byte != 10 && byte != 13 { break }
+        at = at + 1
     }
-    depth == 0 && !in_string
+    at
+}
+
+// Scan a string starting at the quote at `i`; returns
+// (closed, index just past the closing quote). Plain keys may
+// not contain escapes or control bytes.
+fn json_scan_string(text: str, i: u64, plain_key: bool) -> (bool, u64) {
+    let at = i + 1
+    loop {
+        if at >= text.len() { return (false, at) }
+        let byte = text.byte(at)
+        if byte == 92 {
+            if plain_key { return (false, at) }
+            at = at + 2
+            continue
+        }
+        if byte == 34 { return (true, at + 1) }
+        if byte < 32 { return (false, at) }
+        at = at + 1
+    }
+    (false, at)
+}
+
+fn json_scan_value(text: str, i: u64, ctx: u64) -> (bool, u64) {
+    let at = json_skip_ws(text, i)
+    if at >= text.len() { return (false, at) }
+    let byte = text.byte(at)
+    if ctx == 6 {
+        // Scalar only: string, number, true, false, null. The
+        // decoder validates the exact token; shape only needs
+        // to refuse containers and find the token's end.
+        if byte == 34 { return json_scan_string(text, at, false) }
+        if byte == 123 || byte == 91 { return (false, at) }
+        let end = at
+        loop {
+            if end >= text.len() { break }
+            let b = text.byte(end)
+            if b == 44 || b == 125 || b == 93
+                || b == 32 || b == 9 || b == 10 || b == 13 { break }
+            end = end + 1
+        }
+        if end == at { return (false, at) }
+        return (true, end)
+    }
+    if ctx == 4 || ctx == 5 {
+        if byte != 91 { return (false, at) }
+        let elem_ctx = if ctx == 4 { 1 } else { 2 }
+        at = json_skip_ws(text, at + 1)
+        if at < text.len() && text.byte(at) == 93 { return (true, at + 1) }
+        loop {
+            let scanned = json_scan_value(text, at, elem_ctx)
+            if !scanned.0 { return (false, scanned.1) }
+            at = json_skip_ws(text, scanned.1)
+            if at >= text.len() { return (false, at) }
+            if text.byte(at) == 93 { return (true, at + 1) }
+            if text.byte(at) != 44 { return (false, at) }
+            at = at + 1
+        }
+    }
+    // Object contexts 0..3.
+    if byte != 123 { return (false, at) }
+    let allowed = json_allowed_keys(ctx)
+    let seen = Vec.new<str>()
+    at = json_skip_ws(text, at + 1)
+    if at < text.len() && text.byte(at) == 125 { return (true, at + 1) }
+    loop {
+        at = json_skip_ws(text, at)
+        if at >= text.len() || text.byte(at) != 34 { return (false, at) }
+        let key_scan = json_scan_string(text, at, true)
+        if !key_scan.0 { return (false, key_scan.1) }
+        let key = text[at + 1..key_scan.1 - 1].clone()
+        if !allowed.contains(key) || seen.contains(key) {
+            return (false, at)
+        }
+        seen.push(key.clone())
+        at = json_skip_ws(text, key_scan.1)
+        if at >= text.len() || text.byte(at) != 58 { return (false, at) }
+        let child_ctx: u64 = 6
+        if ctx == 0 && key == "documents" { child_ctx = 4 }
+        if ctx == 1 && key == "fields" { child_ctx = 5 }
+        let scanned = json_scan_value(text, at + 1, child_ctx)
+        if !scanned.0 { return (false, scanned.1) }
+        at = json_skip_ws(text, scanned.1)
+        if at >= text.len() { return (false, at) }
+        if text.byte(at) == 125 { return (true, at + 1) }
+        if text.byte(at) != 44 { return (false, at) }
+        at = at + 1
+    }
+    (false, at)
+}
+
+fn json_shape_ok(text: str, ctx: u64) -> bool {
+    let scanned = json_scan_value(text, 0, ctx)
+    scanned.0 && json_skip_ws(text, scanned.1) == text.len()
 }
 
 fn payload_checksum(payload: Persisted) -> str {
@@ -3017,7 +3368,7 @@ fn index_from_payload(data: Persisted) -> Result<Index, str> {
 }
 
 // Default load: only the current format version with a valid
-// checksum and no unknown top-level fields. Legacy v1 files (no
+// checksum and no unknown fields at any level. Legacy v1 files (no
 // checksum) are rejected here, so a downgrade that strips the
 // checksum and renumbers the version cannot slip a rewritten index
 // past a caller who never opted into the old format. The checksum
@@ -3044,9 +3395,8 @@ pub fn Index.from_json_strict(text: str) -> Result<Index, str> {
 
 fn Index.from_json_inner(text: str, allow_legacy: bool) -> Result<Index, str> {
     if text.len() > MAX_INDEX_JSON_BYTES { return .Err("index json is too large") }
-    if !json_top_keys_ok(text,
-        ["version", "k1", "b", "stopwords", "documents", "checksum"]) {
-        return .Err("index json has unknown top-level fields")
+    if !json_shape_ok(text, 0) {
+        return .Err("index json has unknown or duplicate fields")
     }
     let parsed_v2 = try std.json.decode<PersistedV2>(text)
     if parsed_v2 is .Ok(data) {
@@ -3185,8 +3535,8 @@ pub fn Index.from_json_signed(text: str, key: Vec<u8>) -> Result<Index, str> {
     if text.len() > MAX_SIGNED_INDEX_JSON_BYTES {
         return .Err("signed index json is too large")
     }
-    if !json_top_keys_ok(text, ["version", "alg", "payload", "signature"]) {
-        return .Err("signed index json has unknown top-level fields")
+    if !json_shape_ok(text, 3) {
+        return .Err("signed index json has unknown or duplicate fields")
     }
     let parsed = try std.json.decode<PersistedSigned>(text)
     if parsed is .Err(_) { return .Err("signed index json is malformed") }

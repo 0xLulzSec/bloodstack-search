@@ -5,6 +5,13 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Tokenizer fail-closed (Gate3): the three token-flush sites no
+  longer push an empty token when the token buffer fails UTF-8
+  decoding (`to_str() ?? ""`); a malformed buffer is dropped
+  instead, so no empty term can enter the vocabulary, postings,
+  or query terms. Pinned by `negative: tokenize never yields
+  an empty token`.
+
 - Audit fixes: `suggest_scoped` no longer moves its borrowed
   scope parameter (`moved_read_param` failed `blood check` on
   the published tree; it now derives the scope key), and
@@ -36,6 +43,18 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Security
 
+- Scoped fallback amplification (API4): the scoped work budget
+  reset per query term per mode and every abort re-enumerated
+  the scope's term entries, so a 32-term prefix+fuzzy query over
+  another tenant's flooded neighbourhood paid up to 64 budgets
+  plus 64 fallback recomputes (~3.0s/query measured against
+  ~14ms/query tenant-only on an 8k-distinct-term scope). The
+  fallback snapshot is now built once per search and shared by
+  all terms/modes, later expansions skip the flooded walk after
+  the first abort, fuzzy fallback walks a trie over the
+  snapshot, and prefix fallback binary-searches it. Results
+  remain bit-identical to a tenant-only index (negative test).
+
 - **Breaking:** more than `MAX_FILTERS` filters now fails closed
   (empty result) in plain `search` / `search_scoped` instead of
   examining only the first `MAX_FILTERS` — clamping silently
@@ -53,15 +72,28 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   remain as explicit aliases. Unknown top-level fields (and
   escaped top-level keys) are now rejected in every load form,
   including the signed envelope: they sat outside the checksum.
+- Unknown/duplicate fields at any level are now rejected in
+  every load form, including document- and field-object extras
+  and escaped nested keys inside a signed payload: they rode
+  outside the checksum exactly like top-level extras (the
+  decoder ignores them, canonical re-encoding drops them).
+  Files the encoder wrote are unaffected.
+- Scoped trie-walk cost isolation: scoped suggest/prefix/fuzzy
+  walks carry a work budget of the scope's own term entries
+  plus slack and recompute exactly from the scope's own terms
+  past it, so another tenant flooding the prefix/edit
+  neighbourhood with high-df terms can no longer set a scoped
+  query's cost (previously the walk passed every flooded term).
+  Results are bit-identical to a tenant-only index either way.
 - Scoped cost isolation: scoped document-frequency counting and
   scoped scoring now walk the smaller of the term's posting list
   and the scope itself, instead of scanning the full posting list
   and skipping other tenants' postings. A term in 100k of another
   tenant's documents no longer sets this tenant's suggest /
   prefix / exact-search cost; scores and ranking are unchanged
-  (bit-identical, test-verified against a tenant-only index). The
-  trie walk may still pass other tenants' terms in the prefix or
-  edit neighborhood.
+  (bit-identical, test-verified against a tenant-only index).
+  The remaining trie-walk exposure is closed by the scoped
+  work budget above.
 - **Breaking:** a query filter on the scope field naming any
   value other than the scope's now fails closed in
   `search_scoped` (and is an error in `search_scoped_checked`).

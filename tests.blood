@@ -1824,3 +1824,402 @@ test "audit suggest scoped compiles and max query terms enforced" {
     assert joined(tokenize("full_text café—DÉJÀ 42"))
         == "full,text,cafe,deja,42"
 }
+
+test "negative: persistence nested extra fields rejected" {
+    // Unknown fields below the top level rode outside the
+    // checksum exactly like top-level ones: the decoder ignores
+    // them and the canonical re-encoding drops them, so a
+    // document- or field-level extra survived a checksum-valid
+    // load. Every level is shape-checked now.
+    let idx = sample()
+    let text = idx.to_json()
+    let doc_extra = text.replace("\"fields\":", "\"extra\":123,\"fields\":")
+    assert Index.from_json(doc_extra) is .Err(_)
+    assert Index.from_json_strict(doc_extra) is .Err(_)
+    assert Index.from_json_legacy(doc_extra) is .Err(_)
+    let field_extra = text.replace("\"value\":", "\"extra\":123,\"value\":")
+    assert Index.from_json(field_extra) is .Err(_)
+    // An escaped spelling of a nested key is not the plain key
+    // the encoder writes, at any level.
+    let esc_nested = text.replace("\"title\"", "\"tit\\u006ce\"")
+    assert Index.from_json(esc_nested) is .Err(_)
+    let esc_field = text.replace("\"name\"", "\"na\\u006de\"")
+    assert Index.from_json(esc_field) is .Err(_)
+    // A container where a scalar belongs, and a scalar/array
+    // shape swap, fail closed instead of reaching the decoder.
+    let nested_title = text.replace("\"title\":\"Search engines\"",
+        "\"title\":{\"extra\":1}")
+    assert Index.from_json(nested_title) is .Err(_)
+    let legacy = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\"x\",\"title\":\"t\",\"body\":\"b\",\"fields\":[{\"name\":\"tenant\",\"value\":\"a\",\"extra\":1}]}]}"
+    assert Index.from_json_legacy(legacy) is .Err(_)
+    let legacy_doc_extra = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\"x\",\"title\":\"t\",\"body\":\"b\",\"fields\":[],\"extra\":1}]}"
+    assert Index.from_json_legacy(legacy_doc_extra) is .Err(_)
+    // Signed form: a nested extra inside a correctly checksummed
+    // and correctly MACed payload is still refused by the inner
+    // strict load.
+    let key = signing_test_key(5)
+    let envelope = std.json.encode(PersistedSigned {
+        version: 1, alg: "hmac-sha256", payload: doc_extra.clone(),
+        signature: signed_mac_hex(key, doc_extra),
+    })
+    assert Index.from_json_signed(envelope, key) is .Err(_)
+    // Whitespace-formatted valid JSON still loads (the shape
+    // scanner is not a byte-for-byte encoder comparison), and
+    // document text quoting nested JSON keys is data, not shape.
+    let spaced = "{ \"version\" : 1, \"k1\" : 1.2, \"b\" : 0.75, \"stopwords\" : true, \"documents\" : [ { \"id\" : \"x\", \"title\" : \"t\", \"body\" : \"spacedterm\", \"fields\" : [ ] } ] }"
+    let migrated = match Index.from_json_legacy(spaced) {
+        .Ok(v) => v,
+        .Err(_) => Index.new(),
+    }
+    assert migrated.doc_count() == 1
+    assert ids(migrated.search(query("spacedterm"))) == "x"
+}
+
+test "negative: scoped trie flood falls back to scope terms" {
+    // Tenant b floods the shared prefix neighbourhood with 3000
+    // distinct terms at df 40 and the fuzz edit neighbourhood
+    // with ~1300 terms at df 40. Tenant a has two documents.
+    // Exact scoped suggest/prefix/fuzzy must equal a tenant-only
+    // index, and the cost must follow a's corpus, not b's
+    // vocabulary: the scoped trie walk carries a work budget of
+    // a's term entries plus slack, then recomputes from a's own
+    // terms. Walking every flooded term per query (the residual
+    // this pins) costs orders of magnitude more.
+    let idx = Index.new()
+    let _ = idx.add(doc("a1", "sharedmine", "sharedalpha sharedbeta fuzzy")
+        .with_field("tenant", "a"))
+    let _ = idx.add(doc("a2", "sharedalpha", "sharedbeta")
+        .with_field("tenant", "a"))
+    let alone = Index.new()
+    let _ = alone.add(doc("a1", "sharedmine", "sharedalpha sharedbeta fuzzy"))
+    let _ = alone.add(doc("a2", "sharedalpha", "sharedbeta"))
+    let body = ""
+    let j: u64 = 0
+    loop {
+        if j >= 3000 { break }
+        body.push("shared${j} ")
+        j = j + 1
+    }
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let x: u64 = 0
+    loop {
+        if x >= letters.len() { break }
+        let y: u64 = 0
+        loop {
+            if y >= letters.len() { break }
+            body.push("fuzz${letters[x..x + 1]}${letters[y..y + 1]} ")
+            y = y + 1
+        }
+        x = x + 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= 40 { break }
+        let _ = idx.add(doc("b${i}", "beta", body).with_field("tenant", "b"))
+        i = i + 1
+    }
+    let scope = field("tenant", "a")
+    assert joined(idx.suggest_scoped(scope, "shared", 10))
+        == joined(alone.suggest("shared", 10))
+    assert joined(idx.suggest_scoped(scope, "shared", 10))
+        == "sharedalpha,sharedbeta,sharedmine"
+    assert ids(idx.search_scoped(scope, query("shared").prefix(true)))
+        == ids(alone.search(query("shared").prefix(true)))
+    assert ids(idx.search_scoped(scope, query("fuzz").fuzzy(2)))
+        == ids(alone.search(query("fuzz").fuzzy(2)))
+    assert idx.search_scoped(scope, query("fuzz").fuzzy(2)).total == 1
+    let start = std.perf.now_ns()
+    let r: u64 = 0
+    loop {
+        if r >= 100 { break }
+        assert joined(idx.suggest_scoped(scope, "shared", 10))
+            == "sharedalpha,sharedbeta,sharedmine"
+        assert idx.search_scoped(scope, query("shared").prefix(true)).total == 2
+        assert idx.search_scoped(scope, query("fuzz").fuzzy(2)).total == 1
+        r = r + 1
+    }
+    let ms = (std.perf.now_ns() - start) / 1000000
+    // Calibrated 2026-12-31 (ERR-20261231-001 cycle 2): with the
+    // budget this loop measures ~1 s on a loaded shared machine;
+    // a mutant with an effectively infinite scoped_work budget
+    // (walk never falls back) measures ~4.7 s. 2000 ms keeps a
+    // ~2x margin on both sides instead of flaking at 1000 ms.
+    assert ms < 2000
+    // Budget bookkeeping stays exact under replace/remove/clear:
+    // a stale scope_term_entries count would either re-open the
+    // flooded walk or underflow on removal.
+    let _ = idx.add(doc("a2", "sharedgamma", "sharedbeta")
+        .with_field("tenant", "a"))
+    assert joined(idx.suggest_scoped(scope, "shared", 10))
+        == "sharedbeta,sharedalpha,sharedgamma,sharedmine"
+    assert idx.remove("a2")
+    assert joined(idx.suggest_scoped(scope, "shared", 10))
+        == "sharedalpha,sharedbeta,sharedmine"
+    assert joined(idx.suggest_scoped(field("tenant", "nobody"), "shared", 10)) == ""
+    idx.clear()
+    assert joined(idx.suggest_scoped(scope, "shared", 10)) == ""
+    assert idx.search_scoped(scope, query("shared").prefix(true)).total == 0
+}
+
+test "negative: scoped budget fallback exact at cap tie and exact term" {
+    // Genuine budget crossing, by construction not by timing.
+    // Tenant a: 10 documents, each with 18 distinct terms (exact
+    // "shared", exact "fuzzt", 8 of sharedt00..39, 8 of
+    // fuzzt[g-j]0..9; every candidate in exactly 2 documents), so
+    // scope_term_entries = 180 and the scoped work budget is
+    // 180 + 1024 = 1204. Tenant b floods 300 sharedf* terms and
+    // 1296 fuzztfXY terms at df 10.
+    // Prefix/suggest walk: sharedf* sorts before sharedt*, and
+    // each flooded term node charges 1 + min(scope_size, df)
+    // = 1 + 10 = 11, so the flood alone charges >= 3300 > 1204
+    // before any sharedt* candidate is reached; pruning cannot
+    // stop it first (subtree bound min(max_df, scope_size) = 10
+    // exceeds the worst retained df 2). The partial result at
+    // abort therefore holds no candidate: only the fallback
+    // recompute from a's own terms can produce the lists below,
+    // and an append-instead-of-replace fallback would duplicate
+    // or drop terms against the tenant-only oracle.
+    // Fuzzy walk (query fuzzt, cap 2): each trie edge charges
+    // term.len() + 1 = 6, and the fuzztfXY flood subtree alone
+    // charges (1 + 36 + 1296) edges x 6 = 7998 > 1204: the
+    // depth-8 flood nodes are charged before row-minimum
+    // pruning (row_min 3 > cap 2) can cut them. The flood
+    // branch fuzztf* sorts before every fuzzt[g-j]* candidate,
+    // so the partial result at abort holds no fuzzy candidate
+    // either.
+    // Cap/tie/exact: 40 candidates tie at df 2, so the cap keeps
+    // sharedt00..31 / fuzztg0..fuzztj1 and excludes the equally
+    // frequent 32..39; the exact terms rank first in suggest and
+    // score once at full weight in search, never duplicated as
+    // a prefix/fuzzy expansion.
+    let idx = Index.new()
+    let alone = Index.new()
+    let d: u64 = 0
+    loop {
+        if d >= 10 { break }
+        let body = "fuzzt "
+        let k: u64 = 0
+        loop {
+            if k >= 40 { break }
+            if k % 10 == d || (k + 1) % 10 == d {
+                if k < 10 {
+                    body.push("sharedt0${k} fuzztg${k} ")
+                } else if k < 20 {
+                    body.push("sharedt${k} fuzzth${k - 10} ")
+                } else if k < 30 {
+                    body.push("sharedt${k} fuzzti${k - 20} ")
+                } else {
+                    body.push("sharedt${k} fuzztj${k - 30} ")
+                }
+            }
+            k = k + 1
+        }
+        let _ = idx.add(doc("a${d}", "shared", body)
+            .with_field("tenant", "a"))
+        let _ = alone.add(doc("a${d}", "shared", body))
+        d = d + 1
+    }
+    let flood = ""
+    let j: u64 = 0
+    loop {
+        if j >= 300 { break }
+        flood.push("sharedf${j} ")
+        j = j + 1
+    }
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let x: u64 = 0
+    loop {
+        if x >= letters.len() { break }
+        let y: u64 = 0
+        loop {
+            if y >= letters.len() { break }
+            flood.push("fuzztf${letters[x..x + 1]}${letters[y..y + 1]} ")
+            y = y + 1
+        }
+        x = x + 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= 10 { break }
+        let _ = idx.add(doc("b${i}", "beta", flood)
+            .with_field("tenant", "b"))
+        i = i + 1
+    }
+    let scope = field("tenant", "a")
+    // The tied-out terms exist in scope; exclusion is the cap.
+    assert idx.document_frequency_scoped(scope, "shared") == 10
+    assert idx.document_frequency_scoped(scope, "sharedt31") == 2
+    assert idx.document_frequency_scoped(scope, "sharedt32") == 2
+    assert idx.document_frequency_scoped(scope, "sharedf0") == 0
+    // Suggest at cap 33: exact term first, then the 32 tied
+    // candidates in lexicographic order, sharedt32 excluded.
+    let expected = "shared"
+    let k: u64 = 0
+    loop {
+        if k >= 32 { break }
+        if k < 10 {
+            expected.push(",sharedt0${k}")
+        } else {
+            expected.push(",sharedt${k}")
+        }
+        k = k + 1
+    }
+    assert joined(idx.suggest_scoped(scope, "shared", 33)) == expected
+    assert joined(idx.suggest_scoped(scope, "shared", 33))
+        == joined(alone.suggest("shared", 33))
+    // Raising the cap reveals all 40 tied candidates: the cap,
+    // not absence, excluded 32..39 above.
+    assert idx.suggest_scoped(scope, "shared", 100).len() == 41
+    assert joined(idx.suggest_scoped(scope, "shared", 100))
+        .contains("sharedt39")
+    // Prefix and fuzzy search: bit-exact against tenant-only,
+    // including per-hit matched expansion terms and scores, so
+    // a duplicated, appended, or tie-misordered fallback fails.
+    let scoped_prefix = idx.search_scoped(scope,
+        query("shared").prefix(true))
+    let solo_prefix = alone.search(query("shared").prefix(true))
+    assert scoped_prefix.total == 10
+    assert scoped_prefix.total == solo_prefix.total
+    assert ids(scoped_prefix) == ids(solo_prefix)
+    let scoped_fuzzy = idx.search_scoped(scope, query("fuzzt").fuzzy(2))
+    let solo_fuzzy = alone.search(query("fuzzt").fuzzy(2))
+    assert scoped_fuzzy.total == 10
+    assert scoped_fuzzy.total == solo_fuzzy.total
+    assert ids(scoped_fuzzy) == ids(solo_fuzzy)
+    let h: u64 = 0
+    loop {
+        if h >= scoped_prefix.hits.len() { break }
+        assert scoped_prefix.hits[h].score == solo_prefix.hits[h].score
+        assert joined(scoped_prefix.hits[h].matched)
+            == joined(solo_prefix.hits[h].matched)
+        assert !joined(scoped_prefix.hits[h].matched)
+            .contains("sharedt32")
+        assert scoped_fuzzy.hits[h].score == solo_fuzzy.hits[h].score
+        assert joined(scoped_fuzzy.hits[h].matched)
+            == joined(solo_fuzzy.hits[h].matched)
+        assert !joined(scoped_fuzzy.hits[h].matched)
+            .contains("fuzztj2")
+        h = h + 1
+    }
+}
+
+test "negative: 32-term scoped flood fallback not multiplied by term cap" {
+    // API4 differential: the scoped work budget used to reset
+    // per query term per mode, and every abort re-enumerated
+    // the scope's term entries and rebuilt string-keyed
+    // distance/count maps. A 32-term (MAX_QUERY_TERMS)
+    // prefix+fuzzy query over a flooded neighbourhood therefore
+    // paid up to 64 budgets plus 64 fallback recomputes:
+    // measured ~3.0s/query against ~14ms/query for the same
+    // scope tenant-only (200 docs, ~8k distinct scope terms,
+    // tenant b flooding 3000 shared* terms at df 40). The
+    // fallback snapshot is now built once per search, later
+    // expansions skip the flooded walk after the first abort,
+    // and fuzzy fallback walks a trie over the snapshot.
+    // Results must stay bit-identical to the tenant-only index.
+    let idx = Index.new()
+    let alone = Index.new()
+    let i: u64 = 0
+    loop {
+        if i >= 200 { break }
+        let body = ""
+        let j: u64 = 0
+        loop {
+            if j >= 40 { break }
+            body.push("own${i}x${j} shared${j % 32}mine ")
+            j = j + 1
+        }
+        let _ = idx.add(doc("a${i}", "alpha", body)
+            .with_field("tenant", "a"))
+        let _ = alone.add(doc("a${i}", "alpha", body)
+            .with_field("tenant", "a"))
+        i = i + 1
+    }
+    let flood = ""
+    let j: u64 = 0
+    loop {
+        if j >= 3000 { break }
+        flood.push("shared${j} ")
+        j = j + 1
+    }
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let x: u64 = 0
+    loop {
+        if x >= letters.len() { break }
+        let y: u64 = 0
+        loop {
+            if y >= letters.len() { break }
+            flood.push("fuzz${letters[x..x + 1]}${letters[y..y + 1]} ")
+            y = y + 1
+        }
+        x = x + 1
+    }
+    let k: u64 = 0
+    loop {
+        if k >= 40 { break }
+        let _ = idx.add(doc("b${k}", "beta", flood)
+            .with_field("tenant", "b"))
+        k = k + 1
+    }
+    let scope = field("tenant", "a")
+    let qtext = ""
+    let t: u64 = 0
+    loop {
+        if t >= 32 { break }
+        qtext.push("shared${t} ")
+        t = t + 1
+    }
+    let scoped = idx.search_scoped(scope,
+        query(qtext).prefix(true).fuzzy(2))
+    let solo = alone.search_scoped(scope,
+        query(qtext).prefix(true).fuzzy(2))
+    assert scoped.total == 200
+    assert scoped.total == solo.total
+    assert ids(scoped) == ids(solo)
+    let h: u64 = 0
+    loop {
+        if h >= scoped.hits.len() { break }
+        assert scoped.hits[h].score == solo.hits[h].score
+        assert joined(scoped.hits[h].matched)
+            == joined(solo.hits[h].matched)
+        h = h + 1
+    }
+    let start = std.perf.now_ns()
+    let r: u64 = 0
+    loop {
+        if r >= 10 { break }
+        assert idx.search_scoped(scope,
+            query(qtext).prefix(true).fuzzy(2)).total == 200
+        r = r + 1
+    }
+    let ms = (std.perf.now_ns() - start) / 1000000
+    assert ms < 3000
+}
+
+test "negative: tokenize never yields an empty token" {
+    // Gate3: a token buffer that fails UTF-8 decoding must be
+    // dropped, never pushed as "" (empty term in vocabulary,
+    // postings, or query terms). Pin the invariant across
+    // separator, dropped-format, truncation-boundary, and
+    // non-BMP inputs; every flush site (ASCII separator,
+    // Unicode separator, end of input) is exercised.
+    let inputs: Vec<str> = [
+        "alpha beta", "alpha—beta", "alpha。beta", "alpha👋beta",
+        "  ---  ", "sea​rch café", "ＡＢＣ １２３", "straße İstanbul",
+        "a", "α", "👩‍💻", "hello👩‍💻world", "tiếng Łódź œuvre",
+    ]
+    for input in inputs {
+        for term in tokenize(input) {
+            assert !term.is_empty()
+            assert term.len() <= MAX_TOKEN_BYTES
+        }
+    }
+    assert joined(tokenize("alpha—beta")) == "alpha,beta"
+    assert joined(tokenize("alpha beta")) == "alpha,beta"
+    assert joined(tokenize("alpha")) == "alpha"
+    let a127 = "a".repeat(127)
+    for term in tokenize("${a127}αb next") {
+        assert !term.is_empty()
+    }
+    assert joined(tokenize("${a127}αb next")) == "${a127},next"
+}
