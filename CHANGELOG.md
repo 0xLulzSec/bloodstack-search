@@ -5,6 +5,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-01
+
 - Tokenizer fail-closed (Gate3): the three token-flush sites no
   longer push an empty token when the token buffer fails UTF-8
   decoding (`to_str() ?? ""`); a malformed buffer is dropped
@@ -243,8 +245,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## [0.1.0] - 2026-12-31
-
 ### Added
 
 - Inverted index over title, body, and field values, with title
@@ -262,5 +262,18 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   postings on load, with validation of version, parameters, and ids.
 - A naive scan baseline with identical scoring, plus a deterministic
   benchmark comparing it against indexed search.
+
+### Honest limits
+
+- An in-memory, single-process index: documents are held whole
+  and persistence is a single JSON document, not an incremental
+  on-disk format, so it fits only up to the corpus size where
+  holding it in memory stays reasonable. The index has no
+  authorization of its own — tenant filtering is the caller's
+  job and must be applied before results, facets, or counts are
+  shown. No stemming and no CJK segmentation; `edit_distance`
+  is exact and quadratic with no input bound (use the bounded
+  form for untrusted strings). Nothing here is audited or
+  certified.
 
 Tested with Blood toolchain 0.0.28.

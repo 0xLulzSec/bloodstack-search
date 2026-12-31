@@ -862,12 +862,15 @@ test "negative: facet quota clamps direct mutation" {
         q.facet_fields.push("kind")
         i = i + 1
     }
-    let start = std.perf.now_ns()
-    let r = idx.search(q)
-    let ms = (std.perf.now_ns() - start) / 1000000
+    // Deterministic work budget, not wall clock: only the first
+    // MAX_FACET_FIELDS entries are examined, so this charges a
+    // handful of units on any machine, however loaded. Removing
+    // the clamp charges one unit per mutated entry (200,000).
+    let counted = idx.search_counted(q)
+    let r = counted.0
     assert r.total == 1
     assert r.facets.len() == 1
-    assert ms < 500
+    assert counted.1 < 1000
     let scoped = idx.search_scoped(field("kind", "notes"), q)
     assert scoped.total == 1
     // Entries past the clamp are not examined at all, matching the
@@ -954,7 +957,7 @@ test "negative: candidate scoring equals fresh build after churn" {
 }
 
 @timeout(ms: 120000)
-test "perf: rare query ignores slot and tombstone count" {
+test "work-budget: rare query ignores slot and tombstone count" {
     // 20,000 slots, one rare term: candidate-sparse scoring pays for
     // the rare posting list, not for allocating/scanning every slot.
     // The slot-indexed form needed ~14 ms per such query here.
@@ -966,16 +969,23 @@ test "perf: rare query ignores slot and tombstone count" {
         i = i + 1
     }
     let _ = idx.add(doc("rare1", "zzrare", "zzrare"))
-    let start = std.perf.now_ns()
+    // Work budget instead of milliseconds: 400 rare queries charge
+    // for the rare posting list and trie neighbourhood only. A
+    // slot-indexed scan charges ~20,000 units per query here
+    // (~8,000,000 total), loaded machine or not.
+    let units: u64 = 0
     let r: u64 = 0
     loop {
         if r >= 200 { break }
-        assert idx.search(query("zzrare")).total == 1
-        assert idx.search(query("zzrare").prefix(true)).total == 1
+        let exact = idx.search_counted(query("zzrare"))
+        assert exact.0.total == 1
+        units = units + exact.1
+        let prefixed = idx.search_counted(query("zzrare").prefix(true))
+        assert prefixed.0.total == 1
+        units = units + prefixed.1
         r = r + 1
     }
-    let live_ms = (std.perf.now_ns() - start) / 1000000
-    assert live_ms < 1000
+    assert units < 50000
     i = 0
     loop {
         if i >= 20000 { break }
@@ -983,20 +993,23 @@ test "perf: rare query ignores slot and tombstone count" {
         i = i + 1
     }
     assert idx.doc_count() == 1
-    let tomb_start = std.perf.now_ns()
+    units = 0
     r = 0
     loop {
         if r >= 200 { break }
-        assert idx.search(query("zzrare")).total == 1
-        assert idx.search(query("")).total == 1
+        let exact = idx.search_counted(query("zzrare"))
+        assert exact.0.total == 1
+        units = units + exact.1
+        let browse = idx.search_counted(query(""))
+        assert browse.0.total == 1
+        units = units + browse.1
         r = r + 1
     }
-    let tomb_ms = (std.perf.now_ns() - tomb_start) / 1000000
-    assert tomb_ms < 1000
+    assert units < 50000
 }
 
 @timeout(ms: 120000)
-test "perf: trie expansion and remove ignore vocabulary and corpus size" {
+test "work-budget: trie expansion and remove ignore vocabulary and corpus size" {
     // ~80k distinct terms across 200 documents sharing one common
     // term, plus a rare prefix neighborhood. A vocabulary scan per
     // expansion (the old design) pays ~80k term checks — with a
@@ -1023,28 +1036,44 @@ test "perf: trie expansion and remove ignore vocabulary and corpus size" {
     let _ = idx.add(doc("rare", "zzrare zzrarex zzrarey", "commonterm"))
     assert idx.term_count() > 80000
     assert idx.document_frequency("commonterm") == 201
-    let start_ns = std.perf.now_ns()
+    // Work budgets instead of milliseconds (this loop flaked at
+    // 2,380-3,709 ms against a 2,000 ms assert under swarm load
+    // while charging exactly the same units every run): a
+    // vocabulary scan per expansion charges ~80,000 term checks
+    // per iteration, and a corpus rebuild per remove charges
+    // ~80,000 token re-adds per iteration — both orders of
+    // magnitude past these budgets on any machine.
+    let units: u64 = 0
     let r: u64 = 0
     loop {
         if r >= 200 { break }
-        assert idx.suggest("zzrare", 10).len() == 3
-        assert idx.search(query("zzrare").prefix(true)).total == 1
-        assert idx.search(query("zzrara").fuzzy(1)).total == 1
-        assert idx.suggest("zz", 2).len() == 2
+        let suggested = idx.suggest_counted("zzrare", 10)
+        assert suggested.0.len() == 3
+        units = units + suggested.1
+        let prefixed = idx.search_counted(query("zzrare").prefix(true))
+        assert prefixed.0.total == 1
+        units = units + prefixed.1
+        let fuzzed = idx.search_counted(query("zzrara").fuzzy(1))
+        assert fuzzed.0.total == 1
+        units = units + fuzzed.1
+        let short = idx.suggest_counted("zz", 2)
+        assert short.0.len() == 2
+        units = units + short.1
         r = r + 1
     }
-    let query_ms = (std.perf.now_ns() - start_ns) / 1000000
-    assert query_ms < 2000
-    let remove_start_ns = std.perf.now_ns()
+    assert units < 250000
+    units = 0
     let c: u64 = 0
     loop {
         if c >= 200 { break }
-        assert idx.remove("doc0")
-        let _ = idx.add(doc("doc0", "commonterm", victim_body))
+        let removed = idx.remove_counted("doc0")
+        assert removed.0
+        units = units + removed.1
+        let added = idx.add_counted(doc("doc0", "commonterm", victim_body))
+        units = units + added.1
         c = c + 1
     }
-    let remove_ms = (std.perf.now_ns() - remove_start_ns) / 1000000
-    assert remove_ms < 2000
+    assert units < 10000000
     assert idx.doc_count() == 201
     assert idx.document_frequency("commonterm") == 201
     assert idx.search(query("zzrare")).total == 1
@@ -1130,17 +1159,27 @@ test "negative: suggest scoped cost does not fold other tenant fields" {
         i = i + 1
     }
     let scope = field("tenant", "a")
-    let start = std.perf.now_ns()
+    // Work budget: membership is O(1) and fields are pre-folded,
+    // so 150 scoped calls charge only for tenant a's neighbourhood.
+    // Folding tenant b's fields per call charges byte-weighted
+    // units for 500 documents x 20 fields x ~250 bytes per call.
+    let units: u64 = 0
     let r: u64 = 0
     loop {
         if r >= 50 { break }
-        assert joined(idx.suggest_scoped(scope, "shared", 1)) == "sharedmine"
-        assert idx.search_scoped(scope, query("")).total == 1
-        assert idx.search_scoped(scope, query("shared").prefix(true)).total == 1
+        let suggested = idx.suggest_scoped_counted(scope, "shared", 1)
+        assert joined(suggested.0) == "sharedmine"
+        units = units + suggested.1
+        let browse = idx.search_scoped_counted(scope, query(""))
+        assert browse.0.total == 1
+        units = units + browse.1
+        let prefixed = idx.search_scoped_counted(scope,
+            query("shared").prefix(true))
+        assert prefixed.0.total == 1
+        units = units + prefixed.1
         r = r + 1
     }
-    let ms = (std.perf.now_ns() - start) / 1000000
-    assert ms < 500
+    assert units < 600000
 }
 
 test "negative: unicode fold bypass combining format emoji math" {
@@ -1748,17 +1787,26 @@ test "negative: scoped cost follows smaller side not other tenant" {
     let scope = field("tenant", "a")
     assert idx.document_frequency_scoped(scope, "shared0") == 0
     assert idx.document_frequency_scoped(scope, "sharedmine") == 1
-    let start = std.perf.now_ns()
+    // Work budget: scoped counts walk the smaller side (tenant a:
+    // 1 document), never tenant b's 50 posting lists of 2,000.
+    // Scanning those lists charges ~100,000 units per iteration.
+    let units: u64 = 0
     let r: u64 = 0
     loop {
         if r >= 50 { break }
-        assert joined(idx.suggest_scoped(scope, "shared", 1)) == "sharedmine"
-        assert idx.search_scoped(scope, query("shared").prefix(true)).total == 1
-        assert idx.search_scoped(scope, query("sharedmine")).total == 1
+        let suggested = idx.suggest_scoped_counted(scope, "shared", 1)
+        assert joined(suggested.0) == "sharedmine"
+        units = units + suggested.1
+        let prefixed = idx.search_scoped_counted(scope,
+            query("shared").prefix(true))
+        assert prefixed.0.total == 1
+        units = units + prefixed.1
+        let exact = idx.search_scoped_counted(scope, query("sharedmine"))
+        assert exact.0.total == 1
+        units = units + exact.1
         r = r + 1
     }
-    let ms = (std.perf.now_ns() - start) / 1000000
-    assert ms < 1000
+    assert units < 75000
     // Correctness on both counting branches: scope smaller than the
     // posting list (above) and scope larger than it (here), with
     // scores identical to a tenant-only index either way.
@@ -1928,23 +1976,34 @@ test "negative: scoped trie flood falls back to scope terms" {
     assert ids(idx.search_scoped(scope, query("fuzz").fuzzy(2)))
         == ids(alone.search(query("fuzz").fuzzy(2)))
     assert idx.search_scoped(scope, query("fuzz").fuzzy(2)).total == 1
-    let start = std.perf.now_ns()
+    // Work budget instead of the old 2,000 ms assert (calibrated
+    // ~1 s loaded vs ~4.7 s for an infinite-budget mutant, which
+    // flaked whenever swarm load pushed the honest loop past the
+    // line): the scoped walk aborts at its work budget and falls
+    // back to tenant a's own terms, charging a bounded number of
+    // units per iteration. A mutant whose scoped_work budget
+    // never aborts walks all 3,000 flooded prefix terms and
+    // ~1,300 flooded edit terms per iteration and charges
+    // several times this budget, on any machine.
+    let units: u64 = 0
     let r: u64 = 0
     loop {
         if r >= 100 { break }
-        assert joined(idx.suggest_scoped(scope, "shared", 10))
+        let suggested = idx.suggest_scoped_counted(scope, "shared", 10)
+        assert joined(suggested.0)
             == "sharedalpha,sharedbeta,sharedmine"
-        assert idx.search_scoped(scope, query("shared").prefix(true)).total == 2
-        assert idx.search_scoped(scope, query("fuzz").fuzzy(2)).total == 1
+        units = units + suggested.1
+        let prefixed = idx.search_scoped_counted(scope,
+            query("shared").prefix(true))
+        assert prefixed.0.total == 2
+        units = units + prefixed.1
+        let fuzzed = idx.search_scoped_counted(scope,
+            query("fuzz").fuzzy(2))
+        assert fuzzed.0.total == 1
+        units = units + fuzzed.1
         r = r + 1
     }
-    let ms = (std.perf.now_ns() - start) / 1000000
-    // Calibrated 2026-12-31 (ERR-20261231-001 cycle 2): with the
-    // budget this loop measures ~1 s on a loaded shared machine;
-    // a mutant with an effectively infinite scoped_work budget
-    // (walk never falls back) measures ~4.7 s. 2000 ms keeps a
-    // ~2x margin on both sides instead of flaking at 1000 ms.
-    assert ms < 2000
+    assert units < 1500000
     // Budget bookkeeping stays exact under replace/remove/clear:
     // a stale scope_term_entries count would either re-open the
     // flooded walk or underflow on removal.
@@ -2184,16 +2243,23 @@ test "negative: 32-term scoped flood fallback not multiplied by term cap" {
             == joined(solo.hits[h].matched)
         h = h + 1
     }
-    let start = std.perf.now_ns()
+    // Work budget instead of the old 3,000 ms assert (flaked at
+    // 3,189 ms under swarm load): one flooded walk plus one
+    // fallback snapshot per search charges a bounded number of
+    // units. Resetting the budget per query term per mode and
+    // rebuilding the snapshot per abort charges that snapshot
+    // cost up to 64 times per search instead of once.
+    let units: u64 = 0
     let r: u64 = 0
     loop {
         if r >= 10 { break }
-        assert idx.search_scoped(scope,
-            query(qtext).prefix(true).fuzzy(2)).total == 200
+        let counted = idx.search_scoped_counted(scope,
+            query(qtext).prefix(true).fuzzy(2))
+        assert counted.0.total == 200
+        units = units + counted.1
         r = r + 1
     }
-    let ms = (std.perf.now_ns() - start) / 1000000
-    assert ms < 3000
+    assert units < 8000000
 }
 
 test "negative: tokenize never yields an empty token" {
@@ -2222,4 +2288,71 @@ test "negative: tokenize never yields an empty token" {
         assert !term.is_empty()
     }
     assert joined(tokenize("${a127}αb next")) == "${a127},next"
+}
+
+test "negative: work counter discriminates flooded from scoped walk" {
+    // Negative control for every work-budget assert above: the
+    // counter must actually charge for a flooded walk, or those
+    // budgets would pass vacuously. Tenant b floods the shared
+    // prefix neighbourhood with 6,000 terms at df 1 plus one
+    // df-40 term lexicographically last (sharedzz), so top-k
+    // pruning cannot cut tenant b's own walk short; tenant a
+    // has two documents. A scoped suggest whose budget legitimately
+    // covers the flood must walk (and charge for) the whole
+    // neighbourhood, while tenant a's
+    // suggest aborts at its budget and falls back to a's terms,
+    // charging a small fraction — the same discrimination the
+    // flood budget asserts rely on, with no wall clock involved.
+    // If charging were removed or the scoped budget stopped
+    // aborting, the ratio below collapses and this test fails.
+    let idx = Index.new()
+    let _ = idx.add(doc("a1", "sharedmine", "sharedalpha sharedbeta")
+        .with_field("tenant", "a"))
+    let _ = idx.add(doc("a2", "sharedalpha", "sharedbeta")
+        .with_field("tenant", "a"))
+    let body = ""
+    let j: u64 = 0
+    loop {
+        if j >= 6000 { break }
+        body.push("shared${j} ")
+        j = j + 1
+    }
+    let _ = idx.add(doc("b0", "beta", body).with_field("tenant", "b"))
+    let i: u64 = 0
+    loop {
+        if i >= 40 { break }
+        let _ = idx.add(doc("bz${i}", "sharedzz", "beta")
+            .with_field("tenant", "b"))
+        i = i + 1
+    }
+    // Tenant c owns 6,000 terms of its own (none under the
+    // shared prefix except sharedmine), so its scoped budget
+    // legitimately covers walking the whole flooded
+    // neighbourhood and its top-k never fills to prune it:
+    // exactly what tenant a's walk would charge if its budget
+    // stopped aborting.
+    let own = ""
+    let k: u64 = 0
+    loop {
+        if k >= 6000 { break }
+        own.push("own${k} ")
+        k = k + 1
+    }
+    let _ = idx.add(doc("c1", "sharedmine", own).with_field("tenant", "c"))
+    let scope = field("tenant", "a")
+    let counted_a = idx.suggest_scoped_counted(scope, "shared", 10)
+    assert joined(counted_a.0)
+        == "sharedalpha,sharedbeta,sharedmine"
+    let scoped_work = counted_a.1
+    assert scoped_work < 10000
+    let counted_c = idx.suggest_scoped_counted(field("tenant", "c"),
+        "shared", 10)
+    assert joined(counted_c.0) == "sharedmine"
+    let flooded_work = counted_c.1
+    assert flooded_work > scoped_work * 10
+    // And a corpus-wide browse charges per document, so a
+    // slot/corpus scan cannot hide behind a stuck counter either.
+    let browse = idx.search_counted(query(""))
+    assert browse.0.total == 44
+    assert browse.1 > 44
 }

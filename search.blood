@@ -60,6 +60,21 @@ namespace bloodstack_search
 // where its postings sit, so removing it swap-removes exactly those
 // postings and prunes dead trie nodes, in time proportional to the
 // document, not the corpus.
+//
+// Algorithmic work can also be counted deterministically: hot
+// loops charge a counter cell threaded through the call (per trie
+// node/edge visited, posting/member/candidate examined, scope-
+// vocab entry built, facet entry examined, and document term
+// added/removed, byte-weighted where string size drives the
+// cost). Public entry points pass an empty cell, so counting is
+// a no-op in production; the non-public *_counted variants pass
+// a live cell and return the units charged. The perf regression
+// tests assert budgets on those units instead of wall-clock
+// milliseconds: a vocabulary or corpus scan charges orders of
+// magnitude more units however fast or loaded the machine is,
+// and a loaded CI machine charges no extra units at all. The
+// counter saturates far above any test budget, so it never
+// wraps back to a deceptively small value.
 
 pub const TITLE_WEIGHT: u64 = 3
 pub const MAX_EXPANSIONS: u64 = 32
@@ -1325,7 +1340,8 @@ pub fn Index.get(idx: Index, id: str) -> Option<Document> {
 pub fn Index.document_frequency(idx: Index, term: str) -> u64 {
     let terms = query_terms(term, false)
     if terms.is_empty() { return 0 }
-    let node = idx.trie_lookup(terms[0])
+    let cell = Vec.new<u64>()
+    let node = idx.trie_lookup(terms[0], mut cell)
     if node is .Some(at) { return idx.trie[at].df }
     0
 }
@@ -1373,7 +1389,9 @@ pub fn Index.avg_doc_len_scoped(idx: Index, scope: Field) -> f64 {
 
 // Posting-list index of `term` in the document at `slot`, by binary
 // search over its sorted distinct terms; .None when absent.
-fn Index.doc_term_at(idx: Index, slot: u64, term: str) -> Option<u64> {
+fn Index.doc_term_at(idx: Index, slot: u64, term: str,
+    mut cell: Vec<u64>) -> Option<u64> {
+    charge_units(mut cell, 1)
     let lo: u64 = 0
     let hi = idx.doc_terms[slot].len()
     loop {
@@ -1394,7 +1412,8 @@ fn Index.doc_term_at(idx: Index, slot: u64, term: str) -> Option<u64> {
 // list unconditionally let another tenant set this tenant's query
 // cost — a term in 100k of their documents and none of yours cost
 // 100k membership checks per scoped suggest/expansion candidate.
-fn Index.scoped_df(idx: Index, key: str, term: str) -> u64 {
+fn Index.scoped_df(idx: Index, key: str, term: str,
+    mut cell: Vec<u64>) -> u64 {
     let view = idx.postings.get_view(term)
     if view is .None { return 0 }
     let members_view = idx.scope_members.get_view(key)
@@ -1404,8 +1423,9 @@ fn Index.scoped_df(idx: Index, key: str, term: str) -> u64 {
         if members_view is .Some(members) {
             if members.len() < list.len() {
                 for slot in members.items_view() {
+                    charge_units(mut cell, 1)
                     if idx.alive[slot]
-                        && idx.doc_term_at(slot, term) is .Some(_) {
+                        && idx.doc_term_at(slot, term, mut cell) is .Some(_) {
                         count = count + 1
                     }
                 }
@@ -1413,6 +1433,7 @@ fn Index.scoped_df(idx: Index, key: str, term: str) -> u64 {
             }
         }
         for posting in list {
+            charge_units(mut cell, 1)
             if idx.in_scope(key, posting.doc) { count = count + 1 }
         }
     }
@@ -1423,7 +1444,8 @@ pub fn Index.document_frequency_scoped(idx: Index, scope: Field, term: str) -> u
     if !valid_field(scope) { return 0 }
     let terms = query_terms(term, false)
     if terms.is_empty() { return 0 }
-    idx.scoped_df(scope_key_of(scope), terms[0])
+    let cell = Vec.new<u64>()
+    idx.scoped_df(scope_key_of(scope), terms[0], mut cell)
 }
 
 // Work budget for one scoped trie walk, as [spent, budget]. The
@@ -1447,6 +1469,20 @@ fn charge_work(mut work: Vec<u64>, cost: u64) -> bool {
     }
     work[0] = work[0] + cost
     true
+}
+
+// Charge deterministic work units to a counter cell. An empty
+// cell means uncounted (every public entry point): charging is
+// then a single emptiness check, so production pays no counting
+// overhead. A live cell saturates at 2^62: past that the exact
+// count no longer matters (every test budget is many orders of
+// magnitude smaller) and wrapping to a small value must never
+// make an expensive operation look cheap.
+fn charge_units(mut cell: Vec<u64>, cost: u64) {
+    if cell.is_empty() { return }
+    if cell[0] < 4611686018427387904 {
+        cell[0] = cell[0] + cost
+    }
 }
 
 // One snapshot of a scope's distinct terms with their in-scope
@@ -1488,13 +1524,16 @@ fn empty_vocab() -> ScopeVocab {
     }
 }
 
-fn Index.scope_vocab(idx: Index, key: str) -> ScopeVocab {
+fn Index.scope_vocab(idx: Index, key: str,
+    mut cell: Vec<u64>) -> ScopeVocab {
+    charge_units(mut cell, 1)
     let counts = Map.new<str, u64>()
     let view = idx.scope_members.get_view(key)
     if view is .Some(members) {
         for slot in members.items_view() {
             if !idx.alive[slot] { continue }
             for entry in idx.doc_terms[slot] {
+                charge_units(mut cell, 1)
                 // Increment in place; cloning the key into the
                 // map for every term entry (not just every
                 // distinct term) made snapshot building
@@ -1519,6 +1558,11 @@ fn Index.scope_vocab(idx: Index, key: str) -> ScopeVocab {
         order.push(i)
         i = i + 1
     }
+    // Sorting the distinct terms: charge ~n log n comparisons at a
+    // flat 16 units per term so rebuilding the snapshot per query
+    // term (the amplification this snapshot exists to prevent)
+    // charges proportionally every time it happens.
+    charge_units(mut cell, raw_terms.len() * 16)
     order.sort_by({ x, y =>
         if raw_terms[x] < raw_terms[y] { return .Less }
         if raw_terms[x] > raw_terms[y] { return .Greater }
@@ -1538,9 +1582,10 @@ fn Index.scope_vocab(idx: Index, key: str) -> ScopeVocab {
     }
 }
 
-fn Index.ensure_vocab(idx: Index, key: str, mut vocab: ScopeVocab) {
+fn Index.ensure_vocab(idx: Index, key: str, mut vocab: ScopeVocab,
+    mut cell: Vec<u64>) {
     if vocab.terms.is_empty() {
-        let built = idx.scope_vocab(key)
+        let built = idx.scope_vocab(key, mut cell)
         vocab.terms = built.terms
         vocab.dfs = built.dfs
     }
@@ -1553,7 +1598,8 @@ fn Index.ensure_vocab(idx: Index, key: str, mut vocab: ScopeVocab) {
 // ranked df-desc/term-asc, at most `cap` retained — identical
 // output to the trie walk.
 fn scoped_prefix_candidates(vocab: ScopeVocab, prefix: str,
-    exclude_exact: bool, cap: u64) -> (Vec<str>, Vec<u64>) {
+    exclude_exact: bool, cap: u64,
+    mut cell: Vec<u64>) -> (Vec<str>, Vec<u64>) {
     let lo: u64 = 0
     let hi = vocab.terms.len()
     loop {
@@ -1561,15 +1607,17 @@ fn scoped_prefix_candidates(vocab: ScopeVocab, prefix: str,
         let mid = lo + (hi - lo) / 2
         if vocab.terms[mid] < prefix { lo = mid + 1 } else { hi = mid }
     }
+    charge_units(mut cell, 16)
     let best_terms = Vec.new<str>()
     let best_df = Vec.new<u64>()
     let i = lo
     loop {
         if i >= vocab.terms.len() { break }
         if !vocab.terms[i].starts_with(prefix) { break }
+        charge_units(mut cell, 1)
         if !(exclude_exact && vocab.terms[i] == prefix) {
             suggest_candidate(mut best_terms, mut best_df,
-                vocab.terms[i], vocab.dfs[i], cap)
+                vocab.terms[i], vocab.dfs[i], cap, mut cell)
         }
         i = i + 1
     }
@@ -1579,12 +1627,13 @@ fn scoped_prefix_candidates(vocab: ScopeVocab, prefix: str,
 // Build the snapshot trie. Terms are inserted in sorted order,
 // so each node's children are created in ascending byte order
 // and stay sorted without insertion shuffling.
-fn build_vocab_trie(mut vocab: ScopeVocab) {
+fn build_vocab_trie(mut vocab: ScopeVocab, mut cell: Vec<u64>) {
     vocab.trie = Vec.new<TrieNode>()
     vocab.trie.push(trie_node())
     let t: u64 = 0
     loop {
         if t >= vocab.terms.len() { break }
+        charge_units(mut cell, vocab.terms[t].len() + 1)
         let term = vocab.terms[t]
         let df = vocab.dfs[t]
         let node: u64 = 0
@@ -1629,8 +1678,9 @@ fn build_vocab_trie(mut vocab: ScopeVocab) {
 fn vocab_fuzzy_walk(vocab: ScopeVocab, node: u64, term: Vec<u64>,
     cap: u64, row: Vec<u64>, pending: u64, acc: u64,
     mut best_terms: Vec<str>, mut best_dist: Vec<u64>,
-    mut best_df: Vec<u64>) {
+    mut best_df: Vec<u64>, mut cell: Vec<u64>) {
     for edge in vocab.trie[node].children {
+        charge_units(mut cell, term.len() + 1)
         let byte = edge.byte.to_u64()
         let next_pending = pending
         let next_acc = acc
@@ -1686,11 +1736,12 @@ fn vocab_fuzzy_walk(vocab: ScopeVocab, node: u64, term: Vec<u64>,
             let dist = next[term.len()]
             if dist >= 1 && dist <= cap {
                 fuzzy_candidate(mut best_terms, mut best_dist, mut best_df,
-                    vocab.trie[child].term, dist, vocab.trie[child].df)
+                    vocab.trie[child].term, dist, vocab.trie[child].df,
+                    mut cell)
             }
         }
         vocab_fuzzy_walk(vocab, child, term, cap, next, next_pending,
-            next_acc, mut best_terms, mut best_dist, mut best_df)
+            next_acc, mut best_terms, mut best_dist, mut best_df, mut cell)
     }
 }
 
@@ -1701,12 +1752,13 @@ fn vocab_fuzzy_walk(vocab: ScopeVocab, node: u64, term: Vec<u64>,
 // not the shared one and not the scope's distinct terms times
 // the query-term count.
 fn scoped_fuzzy_candidates(mut vocab: ScopeVocab,
-    term_cps: Vec<u64>, cap: u64) -> (Vec<str>, Vec<u64>, Vec<u64>) {
+    term_cps: Vec<u64>, cap: u64,
+    mut cell: Vec<u64>) -> (Vec<str>, Vec<u64>, Vec<u64>) {
     // Build the snapshot trie once per search and walk it per
     // query term instead of running a distance table against
     // every distinct scope term per query term (the 32-term
     // flood amplification: ~100x the tenant-only cost).
-    if vocab.trie.is_empty() { build_vocab_trie(mut vocab) }
+    if vocab.trie.is_empty() { build_vocab_trie(mut vocab, mut cell) }
     let best_terms = Vec.new<str>()
     let best_dist = Vec.new<u64>()
     let best_df = Vec.new<u64>()
@@ -1718,7 +1770,7 @@ fn scoped_fuzzy_candidates(mut vocab: ScopeVocab,
         j = j + 1
     }
     vocab_fuzzy_walk(vocab, 0, term_cps, cap, row, 0, 0,
-        mut best_terms, mut best_dist, mut best_df)
+        mut best_terms, mut best_dist, mut best_df, mut cell)
     (best_terms, best_dist, best_df)
 }
 
@@ -1738,7 +1790,9 @@ fn Index.trie_alloc(mut idx: Index) -> u64 {
 
 // Binary search a node's sorted children for `byte`:
 // (found, position or insertion point, child node).
-fn Index.trie_child(idx: Index, node: u64, byte: u8) -> (bool, u64, u64) {
+fn Index.trie_child(idx: Index, node: u64, byte: u8,
+    mut cell: Vec<u64>) -> (bool, u64, u64) {
+    charge_units(mut cell, 1)
     let lo: u64 = 0
     let hi = idx.trie[node].children.len()
     loop {
@@ -1751,12 +1805,13 @@ fn Index.trie_child(idx: Index, node: u64, byte: u8) -> (bool, u64, u64) {
     (false, lo, 0)
 }
 
-fn Index.trie_lookup(idx: Index, term: str) -> Option<u64> {
+fn Index.trie_lookup(idx: Index, term: str,
+    mut cell: Vec<u64>) -> Option<u64> {
     let node: u64 = 0
     let i: u64 = 0
     loop {
         if i >= term.len() { break }
-        let found = idx.trie_child(node, term.byte(i))
+        let found = idx.trie_child(node, term.byte(i), mut cell)
         if !found.0 { return .None }
         node = found.2
         i = i + 1
@@ -1767,14 +1822,16 @@ fn Index.trie_lookup(idx: Index, term: str) -> Option<u64> {
 // Record `term` at document frequency `df` after an add (the term is
 // new, or its df grew by one): create missing nodes on the path and
 // raise ancestors' max_df, which only grows on this path.
-fn Index.trie_note_added(mut idx: Index, term: str, df: u64) {
+fn Index.trie_note_added(mut idx: Index, term: str, df: u64,
+    mut cell: Vec<u64>) {
+    charge_units(mut cell, term.len() + 1)
     let node: u64 = 0
     if idx.trie[node].max_df < df { idx.trie[node].max_df = df }
     let i: u64 = 0
     loop {
         if i >= term.len() { break }
         let byte = term.byte(i)
-        let found = idx.trie_child(node, byte)
+        let found = idx.trie_child(node, byte, mut cell)
         if found.0 {
             node = found.2
         } else {
@@ -1795,13 +1852,15 @@ fn Index.trie_note_added(mut idx: Index, term: str, df: u64) {
 // shrank by one; zero removes the term): recompute max_df bottom-up
 // along the path — O(term bytes × branching), independent of the
 // vocabulary — then prune nodes the removal emptied.
-fn Index.trie_note_removed(mut idx: Index, term: str, df: u64) {
+fn Index.trie_note_removed(mut idx: Index, term: str, df: u64,
+    mut cell: Vec<u64>) {
+    charge_units(mut cell, term.len() + 1)
     let path: Vec<u64> = [0]
     let node: u64 = 0
     let i: u64 = 0
     loop {
         if i >= term.len() { break }
-        let found = idx.trie_child(node, term.byte(i))
+        let found = idx.trie_child(node, term.byte(i), mut cell)
         if !found.0 { return }
         node = found.2
         path.push(node)
@@ -1814,6 +1873,7 @@ fn Index.trie_note_removed(mut idx: Index, term: str, df: u64) {
         if at == 0 { break }
         at = at - 1
         let current = path[at]
+        charge_units(mut cell, idx.trie[current].children.len())
         let best = idx.trie[current].df
         let c: u64 = 0
         loop {
@@ -1833,7 +1893,7 @@ fn Index.trie_note_removed(mut idx: Index, term: str, df: u64) {
             break
         }
         let parent = path[depth - 1]
-        let found = idx.trie_child(parent, term.byte(depth - 1))
+        let found = idx.trie_child(parent, term.byte(depth - 1), mut cell)
         if found.0 {
             // The position came from trie_child, so this cannot
             // fail; if it ever did, stop pruning rather than free a
@@ -1847,7 +1907,9 @@ fn Index.trie_note_removed(mut idx: Index, term: str, df: u64) {
     }
 }
 
-fn add_tokens(mut tf: Map<str, u64>, tokens: Vec<str>, weight: u64, drop_stopwords: bool) {
+fn add_tokens(mut tf: Map<str, u64>, tokens: Vec<str>, weight: u64, drop_stopwords: bool,
+    mut cell: Vec<u64>) {
+    charge_units(mut cell, tokens.len())
     for t in tokens {
         if drop_stopwords && is_stopword(t) { continue }
         let cur = tf.lookup(t) ?? 0
@@ -1855,11 +1917,17 @@ fn add_tokens(mut tf: Map<str, u64>, tokens: Vec<str>, weight: u64, drop_stopwor
     }
 }
 
-fn weighted_terms(idx: Index, d: Document) -> Map<str, u64> {
+fn weighted_terms(idx: Index, d: Document,
+    mut cell: Vec<u64>) -> Map<str, u64> {
     let tf = Map.new<str, u64>()
-    add_tokens(mut tf, tokenize(d.title), TITLE_WEIGHT, idx.indexed_stopwords)
-    add_tokens(mut tf, tokenize(d.body), 1, idx.indexed_stopwords)
-    for f in d.fields { add_tokens(mut tf, tokenize(f.value), 1, idx.indexed_stopwords) }
+    charge_units(mut cell, d.title.len() / 8 + d.body.len() / 8 + 1)
+    add_tokens(mut tf, tokenize(d.title), TITLE_WEIGHT, idx.indexed_stopwords,
+        mut cell)
+    add_tokens(mut tf, tokenize(d.body), 1, idx.indexed_stopwords, mut cell)
+    for f in d.fields {
+        add_tokens(mut tf, tokenize(f.value), 1, idx.indexed_stopwords,
+            mut cell)
+    }
     tf
 }
 
@@ -1872,13 +1940,25 @@ fn weighted_terms(idx: Index, d: Document) -> Map<str, u64> {
 // id. The returned position increases monotonically over the index's
 // lifetime; it is not a slot index (slots are reused after removal).
 pub fn Index.add(mut idx: Index, d: Document) -> Result<u64, str> {
+    let cell = Vec.new<u64>()
+    idx.add_inner(d, mut cell)
+}
+
+fn Index.add_counted(mut idx: Index, d: Document) -> (Result<u64, str>, u64) {
+    let cell: Vec<u64> = [0]
+    let out = idx.add_inner(d, mut cell)
+    (out, cell[0])
+}
+
+fn Index.add_inner(mut idx: Index, d: Document,
+    mut cell: Vec<u64>) -> Result<u64, str> {
     let checked = validate_document(d)
     if checked is .Err(msg) { return .Err(msg.clone()) }
     if !idx.contains(d.id) && idx.live_docs >= MAX_DOCS {
         return .Err("index is full (MAX_DOCS)")
     }
-    if idx.contains(d.id) { idx.remove(d.id) }
-    let tf = weighted_terms(idx, d)
+    if idx.contains(d.id) { idx.remove_inner(d.id, mut cell) }
+    let tf = weighted_terms(idx, d, mut cell)
     let slot = idx.docs.len()
     let reuse = false
     if !idx.free_slots.is_empty() {
@@ -1888,6 +1968,7 @@ pub fn Index.add(mut idx: Index, d: Document) -> Result<u64, str> {
     let length: u64 = 0
     let entries = Vec.new<DocTerm>()
     tf.for_each({ term, count =>
+        charge_units(mut cell, 1)
         length = length + count
         let at: u64 = 0
         let df: u64 = 0
@@ -1902,7 +1983,7 @@ pub fn Index.add(mut idx: Index, d: Document) -> Result<u64, str> {
             idx.postings.insert(term.clone(), [Posting { doc: slot, tf: count }])
             df = 1
         }
-        idx.trie_note_added(term, df)
+        idx.trie_note_added(term, df, mut cell)
         entries.push(DocTerm { term: term.clone(), at: at })
     })
     entries.sort_by({ x, y =>
@@ -1910,7 +1991,7 @@ pub fn Index.add(mut idx: Index, d: Document) -> Result<u64, str> {
         if x.term > y.term { return .Greater }
         .Equal
     })
-    let folded = folded_filters(d.fields)
+    let folded = folded_filters(d.fields, mut cell)
     if reuse {
         idx.docs[slot] = d.clone()
         idx.alive[slot] = true
@@ -1971,7 +2052,8 @@ pub fn Index.add_all(mut idx: Index, docs: Vec<Document>) -> Result<u64, str> {
         return .Err("index is full (MAX_DOCS)")
     }
     for d in docs {
-        let r = idx.add(d)
+        let cell = Vec.new<u64>()
+        let r = idx.add_inner(d, mut cell)
         if r is .Err(msg) { return .Err(msg.clone()) }
     }
     .Ok(docs.len())
@@ -1981,7 +2063,9 @@ pub fn Index.add_all(mut idx: Index, docs: Vec<Document>) -> Result<u64, str> {
 // `slot` after a swap-remove moved its posting to `at`. The document's
 // entries are sorted by term, so this is a binary search over that
 // document's distinct terms only.
-fn Index.doc_term_moved(mut idx: Index, slot: u64, term: str, at: u64) {
+fn Index.doc_term_moved(mut idx: Index, slot: u64, term: str, at: u64,
+    mut cell: Vec<u64>) {
+    charge_units(mut cell, 1)
     let lo: u64 = 0
     let hi = idx.doc_terms[slot].len()
     loop {
@@ -2005,12 +2089,24 @@ fn Index.doc_term_moved(mut idx: Index, slot: u64, term: str, at: u64) {
 // document is cleared, not merely tombstoned, so removed text is not
 // retained.
 pub fn Index.remove(mut idx: Index, id: str) -> bool {
+    let cell = Vec.new<u64>()
+    idx.remove_inner(id, mut cell)
+}
+
+fn Index.remove_counted(mut idx: Index, id: str) -> (bool, u64) {
+    let cell: Vec<u64> = [0]
+    let out = idx.remove_inner(id, mut cell)
+    (out, cell[0])
+}
+
+fn Index.remove_inner(mut idx: Index, id: str, mut cell: Vec<u64>) -> bool {
     let found = idx.ids.lookup(id)
     if found is .None { return false }
     let slot = found ?? 0
     let i: u64 = 0
     loop {
         if i >= idx.doc_terms[slot].len() { break }
+        charge_units(mut cell, 1)
         let term = idx.doc_terms[slot][i].term.clone()
         let at = idx.doc_terms[slot][i].at
         let has_moved = false
@@ -2026,11 +2122,11 @@ pub fn Index.remove(mut idx: Index, id: str) -> bool {
         })
         if new_len == 0 {
             let _ = idx.postings.remove(term)
-            idx.trie_note_removed(term, 0)
+            idx.trie_note_removed(term, 0, mut cell)
         } else {
-            idx.trie_note_removed(term, new_len)
+            idx.trie_note_removed(term, new_len, mut cell)
             if has_moved && moved_doc != slot {
-                idx.doc_term_moved(moved_doc, term, at)
+                idx.doc_term_moved(moved_doc, term, at, mut cell)
             }
         }
         i = i + 1
@@ -2102,7 +2198,18 @@ pub fn Index.clear(mut idx: Index) {
 // the vocabulary; the common cases (few matches, or a full top-k of
 // frequent terms early in the walk) stop far sooner.
 pub fn Index.suggest(idx: Index, prefix: str, limit: u64) -> Vec<str> {
-    idx.suggest_inner(prefix, limit, .None)
+    let cell = Vec.new<u64>()
+    idx.suggest_inner(prefix, limit, .None, mut cell)
+}
+
+// Counted variant for the work-budget regression tests: same
+// result, plus the deterministic units charged (see header).
+// Not public API; the unit definition may change whenever a new
+// hot loop learns to charge itself.
+fn Index.suggest_counted(idx: Index, prefix: str, limit: u64) -> (Vec<str>, u64) {
+    let cell: Vec<u64> = [0]
+    let out = idx.suggest_inner(prefix, limit, .None, mut cell)
+    (out, cell[0])
 }
 
 // Scoped suggest: only terms occurring in documents that pass the
@@ -2115,12 +2222,24 @@ pub fn Index.suggest(idx: Index, prefix: str, limit: u64) -> Vec<str> {
 // (fail closed).
 pub fn Index.suggest_scoped(idx: Index, scope: Field, prefix: str, limit: u64) -> Vec<str> {
     if !valid_field(scope) { return Vec.new<str>() }
-    idx.suggest_inner(prefix, limit, .Some(scope_key_of(scope)))
+    let cell = Vec.new<u64>()
+    idx.suggest_inner(prefix, limit, .Some(scope_key_of(scope)), mut cell)
+}
+
+fn Index.suggest_scoped_counted(idx: Index, scope: Field, prefix: str,
+    limit: u64) -> (Vec<str>, u64) {
+    if !valid_field(scope) { return (Vec.new<str>(), 0) }
+    let cell: Vec<u64> = [0]
+    let out = idx.suggest_inner(prefix, limit, .Some(scope_key_of(scope)),
+        mut cell)
+    (out, cell[0])
 }
 
 // Bounded insertion into the suggestion top-k, best (df desc, term
 // asc) first; at most `cap` candidates are ever retained.
-fn suggest_candidate(mut best_terms: Vec<str>, mut best_df: Vec<u64>, term: str, df: u64, cap: u64) {
+fn suggest_candidate(mut best_terms: Vec<str>, mut best_df: Vec<u64>, term: str, df: u64, cap: u64,
+    mut cell: Vec<u64>) {
+    charge_units(mut cell, best_terms.len() + 1)
     let at = best_terms.len()
     let i: u64 = 0
     loop {
@@ -2165,7 +2284,9 @@ fn suggest_candidate(mut best_terms: Vec<str>, mut best_df: Vec<u64>, term: str,
 // empty work vector and always complete.
 fn Index.suggest_walk(idx: Index, node: u64, cap: u64, scope: Option<str>,
     scope_size: u64, mut work: Vec<u64>,
-    mut best_terms: Vec<str>, mut best_df: Vec<u64>) -> bool {
+    mut best_terms: Vec<str>, mut best_df: Vec<u64>,
+    mut cell: Vec<u64>) -> bool {
+    charge_units(mut cell, 1)
     let bound = idx.trie[node].max_df
     if scope is .Some(_) && scope_size < bound { bound = scope_size }
     if best_terms.len() >= cap && bound <= best_df[cap - 1] { return true }
@@ -2175,45 +2296,48 @@ fn Index.suggest_walk(idx: Index, node: u64, cap: u64, scope: Option<str>,
         if scope is .Some(key) {
             let charge = if scope_size < df { scope_size } else { df }
             if !charge_work(mut work, charge) { return false }
-            df = idx.scoped_df(key, idx.trie[node].term)
+            df = idx.scoped_df(key, idx.trie[node].term, mut cell)
         }
         if df > 0 {
-            suggest_candidate(mut best_terms, mut best_df, idx.trie[node].term, df, cap)
+            suggest_candidate(mut best_terms, mut best_df, idx.trie[node].term, df, cap,
+                mut cell)
         }
     }
     for edge in idx.trie[node].children {
         if !idx.suggest_walk(edge.node, cap, scope, scope_size, mut work,
-            mut best_terms, mut best_df) { return false }
+            mut best_terms, mut best_df, mut cell) { return false }
     }
     true
 }
 
-fn Index.suggest_inner(idx: Index, prefix: str, limit: u64, scope: Option<str>) -> Vec<str> {
+fn Index.suggest_inner(idx: Index, prefix: str, limit: u64, scope: Option<str>,
+    mut cell: Vec<u64>) -> Vec<str> {
+    charge_units(mut cell, prefix.len() + 1)
     let terms = query_terms(prefix, false)
     let cap = if limit > MAX_SUGGEST_LIMIT { MAX_SUGGEST_LIMIT } else { limit }
     if terms.is_empty() || cap == 0 { return Vec.new<str>() }
     if scope is .Some(key) {
         let scope_size = idx.scope_stats(key).0
         if scope_size == 0 { return Vec.new<str>() }
-        let node = idx.trie_lookup(terms[0])
+        let node = idx.trie_lookup(terms[0], mut cell)
         if node is .None { return Vec.new<str>() }
         let best_terms = Vec.new<str>()
         let best_df = Vec.new<u64>()
         let work = idx.scoped_work(key)
         if idx.suggest_walk(node ?? 0, cap, scope, scope_size, mut work,
-            mut best_terms, mut best_df) {
+            mut best_terms, mut best_df, mut cell) {
             return best_terms
         }
-        let vocab = idx.scope_vocab(key)
-        return scoped_prefix_candidates(vocab, terms[0], false, cap).0
+        let vocab = idx.scope_vocab(key, mut cell)
+        return scoped_prefix_candidates(vocab, terms[0], false, cap, mut cell).0
     }
-    let node = idx.trie_lookup(terms[0])
+    let node = idx.trie_lookup(terms[0], mut cell)
     if node is .None { return Vec.new<str>() }
     let best_terms = Vec.new<str>()
     let best_df = Vec.new<u64>()
     let work = Vec.new<u64>()
     let _ = idx.suggest_walk(node ?? 0, cap, scope, 0, mut work,
-        mut best_terms, mut best_df)
+        mut best_terms, mut best_df, mut cell)
     best_terms
 }
 
@@ -2244,7 +2368,9 @@ struct Expansion {
 // under the prefix cannot set the query's cost.
 fn Index.prefix_walk(idx: Index, node: u64, exclude: str, scope: Option<str>,
     scope_size: u64, mut work: Vec<u64>,
-    mut best_terms: Vec<str>, mut best_df: Vec<u64>) -> bool {
+    mut best_terms: Vec<str>, mut best_df: Vec<u64>,
+    mut cell: Vec<u64>) -> bool {
+    charge_units(mut cell, 1)
     let bound = idx.trie[node].max_df
     if scope is .Some(_) && scope_size < bound { bound = scope_size }
     if best_terms.len() >= MAX_EXPANSIONS
@@ -2255,16 +2381,16 @@ fn Index.prefix_walk(idx: Index, node: u64, exclude: str, scope: Option<str>,
         if scope is .Some(key) {
             let charge = if scope_size < df { scope_size } else { df }
             if !charge_work(mut work, charge) { return false }
-            df = idx.scoped_df(key, idx.trie[node].term)
+            df = idx.scoped_df(key, idx.trie[node].term, mut cell)
         }
         if df > 0 {
             suggest_candidate(mut best_terms, mut best_df, idx.trie[node].term, df,
-                MAX_EXPANSIONS)
+                MAX_EXPANSIONS, mut cell)
         }
     }
     for edge in idx.trie[node].children {
         if !idx.prefix_walk(edge.node, exclude, scope, scope_size, mut work,
-            mut best_terms, mut best_df) { return false }
+            mut best_terms, mut best_df, mut cell) { return false }
     }
     true
 }
@@ -2285,7 +2411,9 @@ fn fuzzy_better(df: u64, dist: u64, term: str,
 }
 
 fn fuzzy_candidate(mut best_terms: Vec<str>, mut best_dist: Vec<u64>,
-    mut best_df: Vec<u64>, term: str, dist: u64, df: u64) {
+    mut best_df: Vec<u64>, term: str, dist: u64, df: u64,
+    mut cell: Vec<u64>) {
+    charge_units(mut cell, best_terms.len() + 1)
     let at = best_terms.len()
     let i: u64 = 0
     loop {
@@ -2339,8 +2467,10 @@ fn fuzzy_candidate(mut best_terms: Vec<str>, mut best_dist: Vec<u64>,
 fn Index.fuzzy_walk(idx: Index, node: u64, term: Vec<u64>, cap: u64, row: Vec<u64>,
     pending: u64, acc: u64,
     scope: Option<str>, scope_size: u64, mut work: Vec<u64>,
-    mut best_terms: Vec<str>, mut best_dist: Vec<u64>, mut best_df: Vec<u64>) -> bool {
+    mut best_terms: Vec<str>, mut best_dist: Vec<u64>, mut best_df: Vec<u64>,
+    mut cell: Vec<u64>) -> bool {
     for edge in idx.trie[node].children {
+        charge_units(mut cell, term.len() + 1)
         if !charge_work(mut work, term.len() + 1) { return false }
         let byte = edge.byte.to_u64()
         let next_pending = pending
@@ -2404,23 +2534,23 @@ fn Index.fuzzy_walk(idx: Index, node: u64, term: Vec<u64>, cap: u64, row: Vec<u6
                 if scope is .Some(key) {
                     let charge = if scope_size < df { scope_size } else { df }
                     if !charge_work(mut work, charge) { return false }
-                    df = idx.scoped_df(key, idx.trie[child].term)
+                    df = idx.scoped_df(key, idx.trie[child].term, mut cell)
                 }
                 if df > 0 {
                     fuzzy_candidate(mut best_terms, mut best_dist, mut best_df,
-                        idx.trie[child].term, dist, df)
+                        idx.trie[child].term, dist, df, mut cell)
                 }
             }
         }
         if !idx.fuzzy_walk(child, term, cap, next, next_pending, next_acc, scope,
             scope_size, mut work,
-            mut best_terms, mut best_dist, mut best_df) { return false }
+            mut best_terms, mut best_dist, mut best_df, mut cell) { return false }
     }
     true
 }
 
 fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>,
-    mut vocab: ScopeVocab) -> Vec<Expansion> {
+    mut vocab: ScopeVocab, mut cell: Vec<u64>) -> Vec<Expansion> {
     let out = Vec.new<Expansion>()
     let scope_size: u64 = 0
     if scope is .Some(key) {
@@ -2430,9 +2560,9 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>,
     if idx.postings.contains(term) {
         let df: u64 = 0
         if scope is .Some(key) {
-            df = idx.scoped_df(key, term)
+            df = idx.scoped_df(key, term, mut cell)
         } else {
-            let node = idx.trie_lookup(term)
+            let node = idx.trie_lookup(term, mut cell)
             if node is .Some(at) { df = idx.trie[at].df }
         }
         if df > 0 {
@@ -2441,12 +2571,13 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>,
     }
     if q.prefix && term.len() >= 2 && vocab.aborted {
         if scope is .Some(key) {
-            idx.ensure_vocab(key, mut vocab)
+            idx.ensure_vocab(key, mut vocab, mut cell)
             let scoped = scoped_prefix_candidates(vocab, term,
-                true, MAX_EXPANSIONS)
+                true, MAX_EXPANSIONS, mut cell)
             let i: u64 = 0
             loop {
                 if i >= scoped.0.len() { break }
+                charge_units(mut cell, 1)
                 out.push(Expansion {
                     term: scoped.0[i].clone(), weight: 0.75, df: scoped.1[i],
                 })
@@ -2454,22 +2585,22 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>,
             }
         }
     } else if q.prefix && term.len() >= 2 {
-        let node = idx.trie_lookup(term)
+        let node = idx.trie_lookup(term, mut cell)
         if node is .Some(at) {
             let found = Vec.new<str>()
             let found_df = Vec.new<u64>()
             let work = Vec.new<u64>()
             if scope is .Some(key) { work = idx.scoped_work(key) }
             if !idx.prefix_walk(at, term, scope, scope_size, mut work,
-                mut found, mut found_df) {
+                mut found, mut found_df, mut cell) {
                 // Budget spent walking other tenants' terms:
                 // recompute exactly from the scope's own terms,
                 // and do not pay another flooded walk this search.
                 vocab.aborted = true
                 if scope is .Some(key) {
-                    idx.ensure_vocab(key, mut vocab)
+                    idx.ensure_vocab(key, mut vocab, mut cell)
                     let scoped = scoped_prefix_candidates(vocab, term,
-                        true, MAX_EXPANSIONS)
+                        true, MAX_EXPANSIONS, mut cell)
                     found = scoped.0
                     found_df = scoped.1
                 }
@@ -2477,6 +2608,7 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>,
             let i: u64 = 0
             loop {
                 if i >= found.len() { break }
+                charge_units(mut cell, 1)
                 out.push(Expansion { term: found[i].clone(), weight: 0.75, df: found_df[i] })
                 i = i + 1
             }
@@ -2485,12 +2617,13 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>,
     let fuzzy = if q.fuzzy > MAX_FUZZY { MAX_FUZZY } else { q.fuzzy }
     if fuzzy > 0 && vocab.aborted {
         if scope is .Some(key) {
-            idx.ensure_vocab(key, mut vocab)
+            idx.ensure_vocab(key, mut vocab, mut cell)
             let scoped = scoped_fuzzy_candidates(mut vocab,
-                codepoints(term), fuzzy)
+                codepoints(term), fuzzy, mut cell)
             let i: u64 = 0
             loop {
                 if i >= scoped.0.len() { break }
+                charge_units(mut cell, out.len() + 1)
                 let already = false
                 for e in out { if e.term == scoped.0[i] { already = true } }
                 if !already {
@@ -2519,11 +2652,11 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>,
         if scope is .Some(key) { work = idx.scoped_work(key) }
         if !idx.fuzzy_walk(0, term_cps, fuzzy, row, 0, 0, scope,
             scope_size, mut work,
-            mut best_terms, mut best_dist, mut best_df) {
+            mut best_terms, mut best_dist, mut best_df, mut cell) {
             vocab.aborted = true
             if scope is .Some(key) {
-                idx.ensure_vocab(key, mut vocab)
-                let scoped = scoped_fuzzy_candidates(mut vocab, term_cps, fuzzy)
+                idx.ensure_vocab(key, mut vocab, mut cell)
+                let scoped = scoped_fuzzy_candidates(mut vocab, term_cps, fuzzy, mut cell)
                 best_terms = scoped.0
                 best_dist = scoped.1
                 best_df = scoped.2
@@ -2532,6 +2665,7 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>,
         let i: u64 = 0
         loop {
             if i >= best_terms.len() { break }
+            charge_units(mut cell, out.len() + 1)
             let already = false
             for e in out { if e.term == best_terms[i] { already = true } }
             if !already {
@@ -2553,18 +2687,26 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>,
 // filters are structured name/value pairs matched exactly — so a
 // filter naming a field the document does not have (including a
 // homograph spelling of a real field) simply matches nothing.
-fn folded_filters(filters: Vec<Field>) -> Vec<Field> {
+fn folded_filters(filters: Vec<Field>, mut cell: Vec<u64>) -> Vec<Field> {
     let out = Vec.new<Field>()
-    for f in filters { out.push(field(fold_case(f.name), fold_case(f.value))) }
+    for f in filters {
+        // Byte-weighted: folding is per-byte work, so a regression
+        // that folds other tenants' large field values per query
+        // charges for every byte it touches.
+        charge_units(mut cell, (f.name.len() + f.value.len()) / 8 + 1)
+        out.push(field(fold_case(f.name), fold_case(f.value)))
+    }
     out
 }
 
 // Filter check against the slot's pre-folded fields: no folding
 // work per candidate, however large the field values are.
-fn Index.passes_folded(idx: Index, slot: u64, folded: Vec<Field>) -> bool {
+fn Index.passes_folded(idx: Index, slot: u64, folded: Vec<Field>,
+    mut cell: Vec<u64>) -> bool {
     for f in folded {
         let ok = false
         for candidate in idx.folded_fields[slot] {
+            charge_units(mut cell, (candidate.name.len() + candidate.value.len()) / 8 + 1)
             if candidate.name == f.name && candidate.value == f.value { ok = true }
         }
         if !ok { return false }
@@ -2643,7 +2785,19 @@ pub fn Index.search_scoped(idx: Index, scope: Field, q: Query) -> SearchResult {
     if !valid_field(scope) {
         return SearchResult { hits: Vec.new<Hit>(), total: 0, facets: Vec.new<Facet>() }
     }
-    idx.search_inner(q, .Some(scope.clone()))
+    let cell = Vec.new<u64>()
+    idx.search_inner(q, .Some(scope.clone()), mut cell)
+}
+
+fn Index.search_scoped_counted(idx: Index, scope: Field,
+    q: Query) -> (SearchResult, u64) {
+    if !valid_field(scope) {
+        return (SearchResult { hits: Vec.new<Hit>(), total: 0,
+            facets: Vec.new<Facet>() }, 0)
+    }
+    let cell: Vec<u64> = [0]
+    let out = idx.search_inner(q, .Some(scope.clone()), mut cell)
+    (out, cell[0])
 }
 
 pub fn Index.search_scoped_checked(idx: Index, scope: Field, q: Query) -> Result<SearchResult, str> {
@@ -2673,7 +2827,14 @@ pub fn Index.search_scoped_checked(idx: Index, scope: Field, q: Query) -> Result
 // An empty or stopword-only query browses every document passing the
 // filters — use search_scoped for multi-tenant data.
 pub fn Index.search(idx: Index, q: Query) -> SearchResult {
-    idx.search_inner(q, .None)
+    let cell = Vec.new<u64>()
+    idx.search_inner(q, .None, mut cell)
+}
+
+fn Index.search_counted(idx: Index, q: Query) -> (SearchResult, u64) {
+    let cell: Vec<u64> = [0]
+    let out = idx.search_inner(q, .None, mut cell)
+    (out, cell[0])
 }
 
 // True when the document at `slot` contains `term`, by binary search
@@ -2681,8 +2842,9 @@ pub fn Index.search(idx: Index, q: Query) -> SearchResult {
 // way for the returned page only, instead of maintaining a matched
 // list per candidate during scoring (whose linear dedup scan made
 // expansion-heavy queries quadratic in matched terms per document).
-fn Index.doc_has_term(idx: Index, slot: u64, term: str) -> bool {
-    idx.doc_term_at(slot, term) is .Some(_)
+fn Index.doc_has_term(idx: Index, slot: u64, term: str,
+    mut cell: Vec<u64>) -> bool {
+    idx.doc_term_at(slot, term, mut cell) is .Some(_)
 }
 
 // Accumulate one expansion's BM25 contribution for one document,
@@ -2708,7 +2870,9 @@ fn note_candidate(mut cand_slots: Vec<u64>, mut scores: Vec<f64>,
     if require_all { hit_mask[cand] = hit_mask[cand] | credited_mask }
 }
 
-fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>) -> SearchResult {
+fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
+    mut cell: Vec<u64>) -> SearchResult {
+    charge_units(mut cell, q.text.len() / 8 + q.filters.len() + 1)
     let empty = SearchResult { hits: Vec.new<Hit>(), total: 0, facets: Vec.new<Facet>() }
     // Over-cap filters fail closed, scoped or not: clamping to the
     // first MAX_FILTERS would drop the rest and broaden the query
@@ -2732,7 +2896,7 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>) -> SearchResul
         }
         filters.push(f.clone())
     }
-    let folded = folded_filters(filters)
+    let folded = folded_filters(filters, mut cell)
     let limit = if q.limit > MAX_LIMIT { MAX_LIMIT } else { q.limit }
     let terms = query_terms(q.text, idx.indexed_stopwords)
     // Scoped statistics: N and average length inside the scope
@@ -2770,12 +2934,14 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>) -> SearchResul
             let view = idx.scope_members.get_view(key)
             if view is .Some(members) {
                 for slot in members.items_view() {
+                    charge_units(mut cell, 1)
                     cand_slots.push(slot)
                     scores.push(0.0)
                 }
             }
         } else {
             idx.ids.for_each({ _id, slot =>
+                charge_units(mut cell, 1)
                 cand_slots.push(slot)
                 scores.push(0.0)
             })
@@ -2802,7 +2968,9 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>) -> SearchResul
         // MAX_QUERY_TERMS terms abort their trie walks.
         let vocab = empty_vocab()
         for term in terms {
-            for expansion in idx.expand(term, q, scope_key, mut vocab) {
+            charge_units(mut cell, 1)
+            for expansion in idx.expand(term, q, scope_key, mut vocab, mut cell) {
+                charge_units(mut cell, 1)
                 let known = best_weight.lookup(expansion.term)
                 if known is .Some(weight) {
                     if expansion.weight > weight {
@@ -2856,8 +3024,9 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>) -> SearchResul
                         if members.len() < list.len() {
                             walked_members = true
                             for slot in members.items_view() {
+                                charge_units(mut cell, 1)
                                 if !idx.alive[slot] { continue }
-                                let at = idx.doc_term_at(slot, expansion_term)
+                                let at = idx.doc_term_at(slot, expansion_term, mut cell)
                                 if at is .Some(posting_at) {
                                     let part = weight * idf * bm25_tf(k1, b,
                                         list[posting_at].tf, idx.doc_len[slot],
@@ -2872,6 +3041,7 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>) -> SearchResul
                 }
                 if !walked_members {
                     for posting in list {
+                        charge_units(mut cell, 1)
                         if scope_key is .Some(key) {
                             if !idx.in_scope(key, posting.doc) { continue }
                         }
@@ -2886,29 +3056,31 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>) -> SearchResul
             }
         }
         // Filter candidates here, where hit_mask lives.
+        charge_units(mut cell, cand_slots.len())
         let order = Vec.new<u64>()
         let c: u64 = 0
         loop {
             if c >= cand_slots.len() { break }
             let include = if q.require_all { hit_mask[c] == full_mask } else { true }
-            if include && idx.passes_folded(cand_slots[c], folded) {
+            if include && idx.passes_folded(cand_slots[c], folded, mut cell) {
                 order.push(c)
             }
             c = c + 1
         }
         return idx.finish_search(q, scope, cand_slots, scores, mut order,
-            distinct_expansions, limit)
+            distinct_expansions, limit, mut cell)
     }
+    charge_units(mut cell, cand_slots.len())
     let order = Vec.new<u64>()
     let c: u64 = 0
     loop {
         if c >= cand_slots.len() { break }
-        if idx.alive[cand_slots[c]] && idx.passes_folded(cand_slots[c], folded) {
+        if idx.alive[cand_slots[c]] && idx.passes_folded(cand_slots[c], folded, mut cell) {
             order.push(c)
         }
         c = c + 1
     }
-    idx.finish_search(q, scope, cand_slots, scores, mut order, distinct_expansions, limit)
+    idx.finish_search(q, scope, cand_slots, scores, mut order, distinct_expansions, limit, mut cell)
 }
 
 // Order candidates (score descending, id ascending — equal scores
@@ -2918,7 +3090,9 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>) -> SearchResul
 // which is exactly the order scoring would have appended them.
 fn Index.finish_search(idx: Index, q: Query, scope: Option<Field>,
     cand_slots: Vec<u64>, scores: Vec<f64>, mut order: Vec<u64>,
-    distinct_expansions: Vec<str>, limit: u64) -> SearchResult {
+    distinct_expansions: Vec<str>, limit: u64,
+    mut cell: Vec<u64>) -> SearchResult {
+    charge_units(mut cell, order.len() * 16 + distinct_expansions.len())
     order.sort_by({ x, y =>
         if scores[x] > scores[y] { return .Less }
         if scores[x] < scores[y] { return .Greater }
@@ -2928,7 +3102,7 @@ fn Index.finish_search(idx: Index, q: Query, scope: Option<Field>,
     })
     let order_slots = Vec.new<u64>()
     for cand in order { order_slots.push(cand_slots[cand]) }
-    let facets = build_facets(idx, order_slots, q.facet_fields, scope)
+    let facets = build_facets(idx, order_slots, q.facet_fields, scope, mut cell)
     let hits = Vec.new<Hit>()
     let pos = q.offset
     loop {
@@ -2937,7 +3111,7 @@ fn Index.finish_search(idx: Index, q: Query, scope: Option<Field>,
         let at = cand_slots[cand]
         let matched = Vec.new<str>()
         for term in distinct_expansions {
-            if idx.doc_has_term(at, term) { matched.push(term.clone()) }
+            if idx.doc_has_term(at, term, mut cell) { matched.push(term.clone()) }
         }
         hits.push(Hit {
             id: idx.docs[at].id.clone(),
@@ -2964,13 +3138,14 @@ fn Index.finish_search(idx: Index, q: Query, scope: Option<Field>,
 // and value ascending), so a high-cardinality field cannot drive
 // unbounded output however the query was built.
 fn build_facets(idx: Index, order: Vec<u64>, facet_fields: Vec<str>,
-    scope: Option<Field>) -> Vec<Facet> {
+    scope: Option<Field>, mut cell: Vec<u64>) -> Vec<Facet> {
     let facets = Vec.new<Facet>()
     let positions = Map.new<str, u64>()
     let seen_fields = Vec.new<str>()
     let examined: u64 = 0
     for name in facet_fields {
         if examined >= MAX_FACET_FIELDS { break }
+        charge_units(mut cell, name.len() / 8 + 1)
         examined = examined + 1
         if name.is_empty() || name.len() > MAX_FIELD_NAME_BYTES
             || name.trim().is_empty() || has_control(name, false) || has_format(name)
@@ -2988,6 +3163,8 @@ fn build_facets(idx: Index, order: Vec<u64>, facet_fields: Vec<str>,
             let fi: u64 = 0
             loop {
                 if fi >= idx.folded_fields[at].len() { break }
+                charge_units(mut cell, (idx.folded_fields[at][fi].name.len()
+                    + idx.folded_fields[at][fi].value.len()) / 8 + 1)
                 let own = idx.folded_fields[at][fi]
                 fi = fi + 1
                 if own.name != folded_name { continue }
@@ -3010,6 +3187,7 @@ fn build_facets(idx: Index, order: Vec<u64>, facet_fields: Vec<str>,
             }
         }
     }
+    charge_units(mut cell, facets.len() * 16)
     // Count descending, then field and value ascending.
     facets.sort_by({ x, y =>
         if x.count > y.count { return .Less }
