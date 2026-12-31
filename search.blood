@@ -1,0 +1,737 @@
+namespace bloodstack_search
+
+// bloodstack-search: full-text search in pure Blood.
+//
+// An inverted index maps each term to its postings (document, weighted
+// term frequency). Title tokens weigh 3, body and field-value tokens
+// weigh 1, and document length uses the same weights, so BM25 length
+// normalization stays consistent with the frequencies it normalizes.
+//
+// Ranking is BM25 with the non-negative idf variant
+//   idf = ln(1 + (N - df + 0.5) / (df + 0.5))
+//   score += weight * idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))
+// Defaults are k1 = 1.2 and b = 0.75.
+//
+// Query terms can expand by prefix (weight 0.75) and by edit distance
+// (weight 1 / (1 + distance)); each expansion is capped at 32 terms so
+// a short prefix over a large vocabulary stays bounded. Filters are
+// exact field/value matches combined with AND. Facets count field
+// values over the full matched set, before limit and offset apply.
+//
+// Persistence is JSON holding the documents and ranking parameters;
+// loading rebuilds the postings from the documents, so a stored file
+// can never disagree with the index built from it.
+
+pub const TITLE_WEIGHT: u64 = 3
+pub const MAX_EXPANSIONS: u64 = 32
+pub const FORMAT_VERSION: u64 = 1
+
+@derive(std.Json)
+pub struct Field {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct Document {
+    pub id: str
+    pub title: str
+    pub body: str
+    pub fields: Vec<Field>
+}
+
+pub fn doc(id: str, title: str, body: str) -> Document {
+    Document { id: id.clone(), title: title.clone(), body: body.clone(), fields: Vec.new<Field>() }
+}
+
+pub fn field(name: str, value: str) -> Field {
+    Field { name: name.clone(), value: value.clone() }
+}
+
+// Append a field and return the document, for chaining at build time.
+// A document may repeat a field name to carry several values.
+pub fn Document.with_field(move d: Document, name: str, value: str) -> Document {
+    d.fields.push(field(name, value))
+    d
+}
+
+pub fn Document.field_values(d: Document, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for f in d.fields {
+        if lower_ascii(f.name) == lower_ascii(name) { out.push(f.value.clone()) }
+    }
+    out
+}
+
+pub struct Hit {
+    pub id: str
+    pub title: str
+    pub score: f64
+    // Index terms that matched this document, in query order.
+    pub matched: Vec<str>
+}
+
+pub struct Facet {
+    pub field: str
+    pub value: str
+    pub count: u64
+}
+
+pub struct SearchResult {
+    pub hits: Vec<Hit>
+    // Matches before limit and offset.
+    pub total: u64
+    pub facets: Vec<Facet>
+}
+
+pub struct Query {
+    pub text: str
+    pub limit: u64
+    pub offset: u64
+    pub prefix: bool
+    // Maximum edit distance for fuzzy expansion; 0 turns it off.
+    pub fuzzy: u64
+    // Every filter must match (AND). Field names and values compare
+    // case-insensitively for ASCII letters.
+    pub filters: Vec<Field>
+    pub facet_fields: Vec<str>
+    // True requires every query term to match; false ranks documents
+    // matching any term.
+    pub require_all: bool
+}
+
+pub fn query(text: str) -> Query {
+    Query {
+        text: text.clone(),
+        limit: 10,
+        offset: 0,
+        prefix: false,
+        fuzzy: 0,
+        filters: Vec.new<Field>(),
+        facet_fields: Vec.new<str>(),
+        require_all: false,
+    }
+}
+
+pub fn Query.limit(move q: Query, limit: u64) -> Query { q.limit = limit; q }
+pub fn Query.offset(move q: Query, offset: u64) -> Query { q.offset = offset; q }
+pub fn Query.prefix(move q: Query, on: bool) -> Query { q.prefix = on; q }
+pub fn Query.fuzzy(move q: Query, max_edits: u64) -> Query { q.fuzzy = max_edits; q }
+pub fn Query.require_all(move q: Query, on: bool) -> Query { q.require_all = on; q }
+
+pub fn Query.filter(move q: Query, name: str, value: str) -> Query {
+    q.filters.push(field(name, value))
+    q
+}
+
+pub fn Query.facet(move q: Query, name: str) -> Query {
+    q.facet_fields.push(name.clone())
+    q
+}
+
+// ---------- tokenizer ----------
+
+pub fn lower_ascii(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn is_token_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128
+}
+
+// Lowercase (ASCII) and split on anything that is not a letter, digit,
+// or non-ASCII byte. Non-ASCII text stays in tokens byte for byte, so
+// UTF-8 words index and search as whole tokens; case folding and edit
+// distance are ASCII-oriented. No stemming is applied.
+pub fn tokenize(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if is_token_byte(b) {
+            if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        } else if !buf.is_empty() {
+            out.push(buf.to_str() ?? "")
+            buf.clear()
+        }
+        i = i + 1
+    }
+    if !buf.is_empty() { out.push(buf.to_str() ?? "") }
+    out
+}
+
+pub fn is_stopword(term: str) -> bool {
+    for w in ["a", "an", "and", "are", "as", "at", "be", "but", "by", "for",
+        "if", "in", "into", "is", "it", "no", "not", "of", "on", "or",
+        "such", "that", "the", "their", "then", "there", "these", "they",
+        "this", "to", "was", "will", "with"] {
+        if term == w { return true }
+    }
+    false
+}
+
+fn query_terms(text: str, drop_stopwords: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    for t in tokenize(text) {
+        if drop_stopwords && is_stopword(t) { continue }
+        if !out.contains(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+// Levenshtein distance over bytes, exact (no cap shortcuts beyond the
+// length-difference check callers apply before calling).
+pub fn edit_distance(a: str, b: str) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    if n == 0 { return m }
+    if m == 0 { return n }
+    let prev = Vec.new<u64>()
+    let j: u64 = 0
+    loop {
+        if j > m { break }
+        prev.push(j)
+        j = j + 1
+    }
+    let i: u64 = 1
+    loop {
+        if i > n { break }
+        let cur = Vec.new<u64>()
+        cur.push(i)
+        let k: u64 = 1
+        loop {
+            if k > m { break }
+            let cost: u64 = if a.byte(i - 1) == b.byte(k - 1) { 0 } else { 1 }
+            let del = prev[k] + 1
+            let ins = cur[k - 1] + 1
+            let sub = prev[k - 1] + cost
+            let best = if del < ins { del } else { ins }
+            cur.push(if sub < best { sub } else { best })
+            k = k + 1
+        }
+        prev = cur
+        i = i + 1
+    }
+    prev[m]
+}
+
+// ---------- index ----------
+
+@derive(Copy)
+struct Posting {
+    doc: u64
+    tf: u64
+}
+
+pub struct Index {
+    docs: Vec<Document>
+    ids: Map<str, u64>
+    doc_len: Vec<u64>
+    postings: Map<str, Vec<Posting>>
+    total_len: u64
+    pub k1: f64
+    pub b: f64
+    pub stopwords: bool
+}
+
+pub fn Index.new() -> Index {
+    Index.with_params(1.2, 0.75, true)
+}
+
+pub fn Index.with_params(k1: f64, b: f64, stopwords: bool) -> Index {
+    Index {
+        docs: Vec.new<Document>(),
+        ids: Map.new<str, u64>(),
+        doc_len: Vec.new<u64>(),
+        postings: Map.new<str, Vec<Posting>>(),
+        total_len: 0,
+        k1: if k1 > 0.0 { k1 } else { 1.2 },
+        b: if b >= 0.0 && b <= 1.0 { b } else { 0.75 },
+        stopwords: stopwords,
+    }
+}
+
+pub fn Index.doc_count(idx: Index) -> u64 { idx.docs.len() }
+pub fn Index.term_count(idx: Index) -> u64 { idx.postings.len() }
+
+pub fn Index.avg_doc_len(idx: Index) -> f64 {
+    if idx.docs.is_empty() { return 0.0 }
+    idx.total_len.to_f64() / idx.docs.len().to_f64()
+}
+
+pub fn Index.contains(idx: Index, id: str) -> bool {
+    idx.ids.contains(id)
+}
+
+pub fn Index.get(idx: Index, id: str) -> Option<Document> {
+    let at = idx.ids.lookup(id)
+    if at is .None { return .None }
+    .Some(idx.docs[at ?? 0].clone())
+}
+
+pub fn Index.document_frequency(idx: Index, term: str) -> u64 {
+    let terms = query_terms(term, false)
+    if terms.is_empty() { return 0 }
+    let list = idx.postings.lookup(terms[0])
+    if list is .None { return 0 }
+    (list ?? Vec.new<Posting>()).len()
+}
+
+fn add_tokens(mut tf: Map<str, u64>, tokens: Vec<str>, weight: u64, drop_stopwords: bool) {
+    for t in tokens {
+        if drop_stopwords && is_stopword(t) { continue }
+        let cur = tf.lookup(t) ?? 0
+        tf.insert(t.clone(), cur + weight)
+    }
+}
+
+fn weighted_terms(idx: Index, d: Document) -> Map<str, u64> {
+    let tf = Map.new<str, u64>()
+    add_tokens(mut tf, tokenize(d.title), TITLE_WEIGHT, idx.stopwords)
+    add_tokens(mut tf, tokenize(d.body), 1, idx.stopwords)
+    for f in d.fields { add_tokens(mut tf, tokenize(f.value), 1, idx.stopwords) }
+    tf
+}
+
+// Add a document. Re-adding an existing id replaces that document.
+// An empty id is an error and leaves the index unchanged.
+pub fn Index.add(mut idx: Index, d: Document) -> Result<u64, str> {
+    if d.id.trim().is_empty() { return .Err("document id is empty") }
+    if idx.contains(d.id) { idx.remove(d.id) }
+    let tf = weighted_terms(idx, d)
+    let position = idx.docs.len()
+    let length: u64 = 0
+    tf.for_each({ term, count =>
+        length = length + count
+        let list = idx.postings.lookup(term) ?? Vec.new<Posting>()
+        list.push(Posting { doc: position, tf: count })
+        idx.postings.insert(term.clone(), list)
+    })
+    idx.ids.insert(d.id.clone(), position)
+    idx.docs.push(d.clone())
+    idx.doc_len.push(length)
+    idx.total_len = idx.total_len + length
+    .Ok(position)
+}
+
+pub fn Index.add_all(mut idx: Index, docs: Vec<Document>) -> Result<u64, str> {
+    let added: u64 = 0
+    for d in docs {
+        let r = idx.add(d)
+        if r is .Err(msg) { return .Err(msg.clone()) }
+        added = added + 1
+    }
+    .Ok(added)
+}
+
+// Remove by id. Rebuilds postings from the remaining documents, which
+// keeps every statistic exact; cost is linear in the corpus.
+pub fn Index.remove(mut idx: Index, id: str) -> bool {
+    if !idx.contains(id) { return false }
+    let fresh = Index.with_params(idx.k1, idx.b, idx.stopwords)
+    for d in idx.docs {
+        if d.id != id {
+            let _ = fresh.add(d)
+        }
+    }
+    idx.docs = fresh.docs
+    idx.ids = fresh.ids
+    idx.doc_len = fresh.doc_len
+    idx.postings = fresh.postings
+    idx.total_len = fresh.total_len
+    true
+}
+
+pub fn Index.clear(mut idx: Index) {
+    idx.docs = Vec.new<Document>()
+    idx.ids = Map.new<str, u64>()
+    idx.doc_len = Vec.new<u64>()
+    idx.postings = Map.new<str, Vec<Posting>>()
+    idx.total_len = 0
+}
+
+// Vocabulary terms starting with `prefix`, most frequent first, then
+// alphabetical. Handy for search-as-you-type suggestions.
+pub fn Index.suggest(idx: Index, prefix: str, limit: u64) -> Vec<str> {
+    let terms = query_terms(prefix, false)
+    if terms.is_empty() || limit == 0 { return Vec.new<str>() }
+    let head = terms[0]
+    let found = Vec.new<str>()
+    idx.postings.for_each({ term, _list =>
+        if term.starts_with(head) { found.push(term.clone()) }
+    })
+    found.sort_by({ x, y =>
+        let df_x = idx.document_frequency(x)
+        let df_y = idx.document_frequency(y)
+        if df_x > df_y { return .Less }
+        if df_x < df_y { return .Greater }
+        if x < y { return .Less }
+        if x > y { return .Greater }
+        .Equal
+    })
+    if found.len() > limit { found.slice(0, limit) } else { found }
+}
+
+// ---------- search ----------
+
+struct Expansion {
+    term: str
+    weight: f64
+}
+
+fn Index.expand(idx: Index, term: str, q: Query) -> Vec<Expansion> {
+    let out = Vec.new<Expansion>()
+    if idx.postings.contains(term) {
+        out.push(Expansion { term: term.clone(), weight: 1.0 })
+    }
+    if q.prefix && term.len() >= 2 {
+        let found = Vec.new<str>()
+        idx.postings.for_each({ vocab, _list =>
+            if vocab != term && vocab.starts_with(term) { found.push(vocab.clone()) }
+        })
+        found.sort()
+        let taken: u64 = 0
+        for vocab in found {
+            if taken >= MAX_EXPANSIONS { break }
+            out.push(Expansion { term: vocab.clone(), weight: 0.75 })
+            taken = taken + 1
+        }
+    }
+    if q.fuzzy > 0 {
+        let candidates = Vec.new<Expansion>()
+        idx.postings.for_each({ vocab, _list =>
+            if vocab != term {
+                let longer = if vocab.len() > term.len() { vocab.len() } else { term.len() }
+                let shorter = if vocab.len() < term.len() { vocab.len() } else { term.len() }
+                if longer - shorter <= q.fuzzy {
+                    let dist = edit_distance(term, vocab)
+                    if dist >= 1 && dist <= q.fuzzy {
+                        candidates.push(Expansion {
+                            term: vocab.clone(),
+                            weight: 1.0 / (1.0 + dist.to_f64()),
+                        })
+                    }
+                }
+            }
+        })
+        // Closest first (highest weight), then alphabetical.
+        candidates.sort_by({ x, y =>
+            if x.weight > y.weight { return .Less }
+            if x.weight < y.weight { return .Greater }
+            if x.term < y.term { return .Less }
+            if x.term > y.term { return .Greater }
+            .Equal
+        })
+        let taken: u64 = 0
+        for candidate in candidates {
+            if taken >= MAX_EXPANSIONS { break }
+            let already = false
+            for e in out { if e.term == candidate.term { already = true } }
+            if !already {
+                out.push(candidate.clone())
+                taken = taken + 1
+            }
+        }
+    }
+    out
+}
+
+fn passes_filters(d: Document, filters: Vec<Field>) -> bool {
+    for f in filters {
+        let ok = false
+        for own in d.fields {
+            if lower_ascii(own.name) == lower_ascii(f.name)
+                && lower_ascii(own.value) == lower_ascii(f.value) {
+                ok = true
+            }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+fn bm25_idf(doc_count: u64, df: u64) -> f64 {
+    let n = doc_count.to_f64()
+    let d = df.to_f64()
+    (1.0 + (n - d + 0.5) / (d + 0.5)).ln()
+}
+
+fn bm25_tf(k1: f64, b: f64, tf: u64, doc_len: u64, avg_len: f64) -> f64 {
+    let f = tf.to_f64()
+    let ratio = if avg_len > 0.0 { doc_len.to_f64() / avg_len } else { 1.0 }
+    f * (k1 + 1.0) / (f + k1 * (1.0 - b + b * ratio))
+}
+
+pub fn Index.search(idx: Index, q: Query) -> SearchResult {
+    let terms = query_terms(q.text, idx.stopwords)
+    let n = idx.docs.len()
+    let scores = Vec.new<f64>()
+    let term_hits = Vec.new<u64>()
+    let seen_stamp = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        scores.push(0.0)
+        term_hits.push(0)
+        seen_stamp.push(0)
+        i = i + 1
+    }
+    let matched_doc = Vec.new<u64>()
+    let matched_term = Vec.new<str>()
+    let avg_len = idx.avg_doc_len()
+    let term_index: u64 = 0
+    for term in terms {
+        term_index = term_index + 1
+        for expansion in idx.expand(term, q) {
+            let list = idx.postings.lookup(expansion.term) ?? Vec.new<Posting>()
+            let idf = bm25_idf(n, list.len())
+            for posting in list {
+                let part = expansion.weight * idf
+                    * bm25_tf(idx.k1, idx.b, posting.tf, idx.doc_len[posting.doc], avg_len)
+                scores[posting.doc] = scores[posting.doc] + part
+                if seen_stamp[posting.doc] != term_index {
+                    seen_stamp[posting.doc] = term_index
+                    term_hits[posting.doc] = term_hits[posting.doc] + 1
+                }
+                matched_doc.push(posting.doc)
+                matched_term.push(expansion.term.clone())
+            }
+        }
+    }
+    // Collect, filter, and order by score descending, id ascending.
+    // An empty query browses: every filtered document, score 0.
+    let order = Vec.new<u64>()
+    let d: u64 = 0
+    loop {
+        if d >= n { break }
+        let include = if terms.is_empty() {
+            true
+        } else if q.require_all {
+            term_hits[d] == terms.len()
+        } else {
+            term_hits[d] > 0
+        }
+        if include && passes_filters(idx.docs[d], q.filters) { order.push(d) }
+        d = d + 1
+    }
+    order.sort_by({ x, y =>
+        if scores[x] > scores[y] { return .Less }
+        if scores[x] < scores[y] { return .Greater }
+        if idx.docs[x].id < idx.docs[y].id { return .Less }
+        if idx.docs[x].id > idx.docs[y].id { return .Greater }
+        .Equal
+    })
+    let facets = build_facets(idx.docs, order, q.facet_fields)
+    let hits = Vec.new<Hit>()
+    let pos = q.offset
+    loop {
+        if pos >= order.len() || hits.len() >= q.limit { break }
+        let at = order[pos]
+        let matched = Vec.new<str>()
+        let m: u64 = 0
+        loop {
+            if m >= matched_doc.len() { break }
+            if matched_doc[m] == at && !matched.contains(matched_term[m]) {
+                matched.push(matched_term[m].clone())
+            }
+            m = m + 1
+        }
+        hits.push(Hit {
+            id: idx.docs[at].id.clone(),
+            title: idx.docs[at].title.clone(),
+            score: scores[at],
+            matched: matched,
+        })
+        pos = pos + 1
+    }
+    SearchResult { hits: hits, total: order.len(), facets: facets }
+}
+
+fn build_facets(docs: Vec<Document>, order: Vec<u64>, facet_fields: Vec<str>) -> Vec<Facet> {
+    let facets = Vec.new<Facet>()
+    for name in facet_fields {
+        for at in order {
+            for value in docs[at].field_values(name) {
+                let found = false
+                let i: u64 = 0
+                loop {
+                    if i >= facets.len() { break }
+                    if lower_ascii(facets[i].field) == lower_ascii(name)
+                        && facets[i].value == value {
+                        let bumped = facets[i].clone()
+                        bumped.count = bumped.count + 1
+                        facets[i] = bumped
+                        found = true
+                        break
+                    }
+                    i = i + 1
+                }
+                if !found {
+                    facets.push(Facet { field: name.clone(), value: value.clone(), count: 1 })
+                }
+            }
+        }
+    }
+    // Count descending, then field and value ascending.
+    facets.sort_by({ x, y =>
+        if x.count > y.count { return .Less }
+        if x.count < y.count { return .Greater }
+        if x.field < y.field { return .Less }
+        if x.field > y.field { return .Greater }
+        if x.value < y.value { return .Less }
+        if x.value > y.value { return .Greater }
+        .Equal
+    })
+    facets
+}
+
+// Convenience wrapper for the common case.
+pub fn Index.search_text(idx: Index, text: str, limit: u64) -> Vec<Hit> {
+    idx.search(query(text).limit(limit)).hits
+}
+
+// ---------- naive baseline ----------
+
+// Rank by scanning and re-tokenizing every document on each call, with
+// the same BM25 formula and weights as the index. This is the honest
+// baseline the benchmark compares against: identical scoring, no
+// precomputed postings, exact terms only.
+pub fn naive_search(docs: Vec<Document>, text: str, limit: u64) -> Vec<Hit> {
+    let terms = query_terms(text, true)
+    let n = docs.len()
+    // First pass: tokenize every document, keep only the query-term
+    // frequencies and the weighted length. No postings are retained
+    // between calls, which is exactly the cost the index removes.
+    let per_doc = Vec.new<Vec<u64>>()
+    let lengths = Vec.new<u64>()
+    let df = Vec.new<u64>()
+    for _term in terms { df.push(0) }
+    let total_len: u64 = 0
+    for d in docs {
+        let counts = Vec.new<u64>()
+        for _term in terms { counts.push(0) }
+        let length: u64 = 0
+        length = length + naive_count(mut counts, terms, tokenize(d.title), TITLE_WEIGHT)
+        length = length + naive_count(mut counts, terms, tokenize(d.body), 1)
+        for f in d.fields {
+            length = length + naive_count(mut counts, terms, tokenize(f.value), 1)
+        }
+        let t: u64 = 0
+        loop {
+            if t >= terms.len() { break }
+            if counts[t] > 0 { df[t] = df[t] + 1 }
+            t = t + 1
+        }
+        per_doc.push(counts)
+        lengths.push(length)
+        total_len = total_len + length
+    }
+    let avg_len = if n == 0 { 0.0 } else { total_len.to_f64() / n.to_f64() }
+    let hits = Vec.new<Hit>()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let score: f64 = 0.0
+        let matched = Vec.new<str>()
+        let t: u64 = 0
+        loop {
+            if t >= terms.len() { break }
+            let tf = per_doc[i][t]
+            if tf > 0 {
+                score = score + bm25_idf(n, df[t])
+                    * bm25_tf(1.2, 0.75, tf, lengths[i], avg_len)
+                matched.push(terms[t].clone())
+            }
+            t = t + 1
+        }
+        if score > 0.0 {
+            hits.push(Hit { id: docs[i].id.clone(), title: docs[i].title.clone(), score: score, matched: matched })
+        }
+        i = i + 1
+    }
+    hits.sort_by({ x, y =>
+        if x.score > y.score { return .Less }
+        if x.score < y.score { return .Greater }
+        if x.id < y.id { return .Less }
+        if x.id > y.id { return .Greater }
+        .Equal
+    })
+    if hits.len() > limit { hits.slice(0, limit) } else { hits }
+}
+
+fn naive_count(mut counts: Vec<u64>, terms: Vec<str>, tokens: Vec<str>, weight: u64) -> u64 {
+    let length: u64 = 0
+    for token in tokens {
+        if is_stopword(token) { continue }
+        length = length + weight
+        let t: u64 = 0
+        loop {
+            if t >= terms.len() { break }
+            if token == terms[t] { counts[t] = counts[t] + weight }
+            t = t + 1
+        }
+    }
+    length
+}
+
+// ---------- JSON persistence ----------
+
+@derive(std.Json)
+struct Persisted {
+    version: u64
+    k1: f64
+    b: f64
+    stopwords: bool
+    documents: Vec<Document>
+}
+
+pub fn Index.to_json(idx: Index) -> str {
+    std.json.encode(Persisted {
+        version: FORMAT_VERSION,
+        k1: idx.k1,
+        b: idx.b,
+        stopwords: idx.stopwords,
+        documents: idx.docs.clone(),
+    })
+}
+
+pub fn Index.from_json(text: str) -> Result<Index, str> {
+    let parsed = try std.json.decode<Persisted>(text)
+    if parsed is .Err(_) { return .Err("index json is malformed") }
+    let data = match parsed {
+        .Ok(v) => v,
+        .Err(_) => Persisted { version: 0, k1: 1.2, b: 0.75, stopwords: true, documents: Vec.new<Document>() },
+    }
+    if data.version != FORMAT_VERSION {
+        return .Err("unsupported index format version: ${data.version}")
+    }
+    if data.k1 <= 0.0 || data.b < 0.0 || data.b > 1.0 {
+        return .Err("ranking parameters are out of range")
+    }
+    let idx = Index.with_params(data.k1, data.b, data.stopwords)
+    for d in data.documents {
+        if d.id.trim().is_empty() { return .Err("document id is empty") }
+        if idx.contains(d.id) { return .Err("duplicate document id: ${d.id}") }
+        let added = idx.add(d)
+        if added is .Err(msg) { return .Err(msg.clone()) }
+    }
+    .Ok(idx)
+}
+
+pub fn Index.save(idx: Index, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, idx.to_json())?
+}
+
+pub fn Index.load(path: str) -> Result<Index, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Index.from_json(std.sys.Fs.read_text(path)?)
+}

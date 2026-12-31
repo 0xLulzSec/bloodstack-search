@@ -1,0 +1,245 @@
+namespace bloodstack_search
+
+fn sample() -> Index {
+    let idx = Index.new()
+    let _ = idx.add(doc("a", "Search engines", "An inverted index maps terms to documents for fast search.")
+        .with_field("kind", "guide").with_field("lang", "en"))
+    let _ = idx.add(doc("b", "Ranking documents", "BM25 ranking uses term frequency and document length.")
+        .with_field("kind", "notes").with_field("lang", "en"))
+    let _ = idx.add(doc("c", "Cooking rice", "Rinse rice and rest it after cooking.")
+        .with_field("kind", "notes").with_field("lang", "en"))
+    let _ = idx.add(doc("d", "Panduan pencarian", "Indeks terbalik untuk pencarian dokumen yang cepat.")
+        .with_field("kind", "guide").with_field("lang", "id"))
+    idx
+}
+
+fn ids(result: SearchResult) -> str {
+    let out = Vec.new<str>()
+    for hit in result.hits { out.push(hit.id.clone()) }
+    std.text.join(out, ",")
+}
+
+test "tokenizer lowercases and splits" {
+    assert std.text.join(tokenize("Hello, BM25! full-text 42"), ",") == "hello,bm25,full,text,42"
+    assert tokenize("  ---  ").is_empty()
+    assert std.text.join(tokenize("café DÉJÀ"), ",") == "café,dÉjÀ"
+}
+
+test "stopwords" {
+    assert is_stopword("the")
+    assert !is_stopword("search")
+    let idx = sample()
+    assert idx.document_frequency("the") == 0
+    assert idx.search(query("the")).total == 4
+}
+
+test "edit distance" {
+    assert edit_distance("search", "search") == 0
+    assert edit_distance("serch", "search") == 1
+    assert edit_distance("kitten", "sitting") == 3
+    assert edit_distance("", "abc") == 3
+    assert edit_distance("abc", "") == 3
+}
+
+test "exact search ranks title matches first" {
+    let idx = sample()
+    let result = idx.search(query("search"))
+    assert result.total == 1
+    assert ids(result) == "a"
+    assert result.hits[0].score > 0.0
+    assert std.text.join(result.hits[0].matched, ",") == "search"
+}
+
+test "bm25 prefers higher frequency and shorter documents" {
+    let idx = Index.new()
+    let _ = idx.add(doc("short", "apple", "apple"))
+    let _ = idx.add(doc("long", "fruit bowl", "apple banana cherry grape melon peach plum pear fig date"))
+    let _ = idx.add(doc("none", "vegetables", "carrot potato onion"))
+    let result = idx.search(query("apple"))
+    assert ids(result) == "short,long"
+    assert result.hits[0].score > result.hits[1].score
+}
+
+test "rare terms outweigh common terms" {
+    let idx = Index.new()
+    let _ = idx.add(doc("rare", "zebra", "common words here"))
+    let _ = idx.add(doc("plain", "common", "common common common"))
+    let _ = idx.add(doc("plain2", "common", "common"))
+    let result = idx.search(query("zebra common"))
+    assert result.hits[0].id == "rare"
+}
+
+test "require all terms" {
+    let idx = sample()
+    assert idx.search(query("inverted ranking")).total == 2
+    let both = idx.search(query("inverted index").require_all(true))
+    assert ids(both) == "a"
+    assert idx.search(query("inverted ranking").require_all(true)).total == 0
+}
+
+test "prefix expansion" {
+    let idx = sample()
+    assert idx.search(query("rank")).total == 0
+    let result = idx.search(query("rank").prefix(true))
+    assert ids(result) == "b"
+    assert std.text.join(result.hits[0].matched, ",") == "ranking"
+    // One-letter prefixes do not expand.
+    assert idx.search(query("r").prefix(true)).total == 0
+}
+
+test "fuzzy expansion" {
+    let idx = sample()
+    assert idx.search(query("serch")).total == 0
+    assert ids(idx.search(query("serch").fuzzy(1))) == "a"
+    assert idx.search(query("serch").fuzzy(0)).total == 0
+    assert idx.search(query("zzzzzz").fuzzy(2)).total == 0
+}
+
+test "filters combine with and" {
+    let idx = sample()
+    assert ids(idx.search(query("documents").filter("kind", "notes"))) == "b"
+    assert idx.search(query("documents").filter("kind", "guide").filter("lang", "id")).total == 0
+    assert ids(idx.search(query("").filter("KIND", "Guide"))) == "a,d"
+}
+
+test "facets count the full matched set" {
+    let idx = sample()
+    let result = idx.search(query("").facet("kind").facet("lang").limit(1))
+    assert result.total == 4
+    assert result.hits.len() == 1
+    assert result.facets.len() == 4
+    assert result.facets[0].count == 3
+    let kinds = idx.search(query("documents").facet("kind"))
+    assert kinds.facets.len() == 2
+}
+
+test "limit and offset page through results" {
+    let idx = sample()
+    let page1 = idx.search(query("").limit(2))
+    let page2 = idx.search(query("").limit(2).offset(2))
+    assert ids(page1) == "a,b"
+    assert ids(page2) == "c,d"
+    assert page1.total == 4
+    assert idx.search(query("").limit(0)).hits.is_empty()
+    assert idx.search(query("").offset(99)).hits.is_empty()
+}
+
+test "empty query browses in id order" {
+    let idx = sample()
+    let result = idx.search(query(""))
+    assert ids(result) == "a,b,c,d"
+    assert result.hits[0].score == 0.0
+}
+
+test "add replaces and remove rebuilds" {
+    let idx = sample()
+    let _ = idx.add(doc("c", "Search cooking", "search search"))
+    assert idx.doc_count() == 4
+    assert idx.search(query("rice")).total == 0
+    assert idx.search(query("search")).total == 2
+    assert idx.remove("c")
+    assert idx.doc_count() == 3
+    assert idx.search(query("search")).total == 1
+    assert !idx.remove("c")
+    assert idx.add(doc("  ", "x", "y")) is .Err(_)
+    assert idx.doc_count() == 3
+}
+
+test "index statistics" {
+    let idx = sample()
+    assert idx.doc_count() == 4
+    assert idx.term_count() > 10
+    assert idx.avg_doc_len() > 0.0
+    assert idx.contains("b")
+    assert !idx.contains("zz")
+    assert idx.document_frequency("documents") == 2
+    let got = idx.get("b")
+    assert got is .Some(d) && d.title == "Ranking documents"
+}
+
+test "suggest orders by frequency" {
+    let idx = sample()
+    let out = idx.suggest("do", 10)
+    assert out.contains("documents")
+    assert out.contains("document")
+    assert idx.suggest("zz", 10).is_empty()
+    assert idx.suggest("do", 1).len() == 1
+}
+
+test "json round trip preserves search" {
+    let idx = sample()
+    let text = idx.to_json()
+    let back = Index.from_json(text)
+    assert back is .Ok(_)
+    let restored = match back { .Ok(v) => v, .Err(_) => Index.new() }
+    assert restored.doc_count() == 4
+    assert ids(restored.search(query("search"))) == "a"
+    assert ids(restored.search(query("").filter("lang", "id"))) == "d"
+    let before = idx.search(query("documents"))
+    let after = restored.search(query("documents"))
+    assert before.hits[0].score == after.hits[0].score
+}
+
+test "json errors are reported" {
+    assert Index.from_json("not json") is .Err(_)
+    assert Index.from_json("{\"version\":99,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[]}") is .Err(_)
+    assert Index.from_json("{\"version\":1,\"k1\":-1.0,\"b\":0.75,\"stopwords\":true,\"documents\":[]}") is .Err(_)
+    let dup = "{\"version\":1,\"k1\":1.2,\"b\":0.75,\"stopwords\":true,\"documents\":[{\"id\":\"x\",\"title\":\"t\",\"body\":\"b\",\"fields\":[]},{\"id\":\"x\",\"title\":\"t\",\"body\":\"b\",\"fields\":[]}]}"
+    assert Index.from_json(dup) is .Err(_)
+}
+
+test "save and load through a file" {
+    provide { std.sys.MemFs } {
+        let idx = sample()
+        idx.save("index.json")?
+        let loaded = Index.load("index.json")?
+        assert loaded is .Ok(_)
+        let restored = match loaded { .Ok(v) => v, .Err(_) => Index.new() }
+        assert restored.doc_count() == 4
+        assert ids(restored.search(query("ranking"))) == "b"
+    }
+}
+
+test "naive scan agrees with the index" {
+    let docs: Vec<Document> = [
+        doc("a", "Search engines", "An inverted index maps terms to documents for fast search."),
+        doc("b", "Ranking documents", "BM25 ranking uses term frequency and document length."),
+        doc("c", "Cooking rice", "Rinse rice and rest it after cooking."),
+    ]
+    let idx = Index.new()
+    let _ = idx.add_all(docs)
+    for text in ["search", "documents ranking", "rice", "index terms"] {
+        let fast = idx.search_text(text, 10)
+        let slow = naive_search(docs, text, 10)
+        assert fast.len() == slow.len()
+        let i: u64 = 0
+        loop {
+            if i >= fast.len() { break }
+            assert fast[i].id == slow[i].id
+            let diff = fast[i].score - slow[i].score
+            assert diff < 0.000000001 && diff > -0.000000001
+            i = i + 1
+        }
+    }
+}
+
+test "custom ranking parameters" {
+    let idx = Index.with_params(2.0, 0.0, false)
+    let _ = idx.add(doc("a", "the cat", "the cat sat"))
+    assert idx.document_frequency("the") == 1
+    assert idx.k1 == 2.0
+    let clamped = Index.with_params(-1.0, 5.0, true)
+    assert clamped.k1 == 1.2
+    assert clamped.b == 0.75
+}
+
+test "field values are searchable and repeatable" {
+    let idx = Index.new()
+    let _ = idx.add(doc("a", "Post", "body text").with_field("tag", "blood").with_field("tag", "search"))
+    let _ = idx.add(doc("b", "Other", "body text").with_field("tag", "cooking"))
+    assert ids(idx.search(query("blood"))) == "a"
+    assert ids(idx.search(query("").filter("tag", "search"))) == "a"
+    let result = idx.search(query("").facet("tag"))
+    assert result.facets.len() == 3
+}
+

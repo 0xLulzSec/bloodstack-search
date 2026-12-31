@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_search; not part of the library.
+Package {
+    name: "bloodstack_search_example"
+    version: "0.1.0"
+    entry: "bloodstack_search.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bloodstack_search", source: .Path { path: ".." }, caps: [] }
+    ]
+}

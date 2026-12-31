@@ -1,0 +1,170 @@
+namespace bloodstack_search
+
+// Runnable example. With no arguments it indexes a small catalog and
+// runs a few searches. With `bench` it builds a deterministic corpus
+// and times indexed search against the naive scan baseline.
+
+fn catalog() -> Vec<Document> {
+    [
+        doc("d1", "Blood language guide", "Ownership, effects and failures in Blood programs, with worked examples.")
+            .with_field("kind", "guide").with_field("lang", "en"),
+        doc("d2", "Search ranking notes", "BM25 ranking over an inverted index: term frequency, document length, saturation.")
+            .with_field("kind", "notes").with_field("lang", "en"),
+        doc("d3", "Panduan bahasa Blood", "Kepemilikan dan efek dalam program Blood, dengan contoh lengkap.")
+            .with_field("kind", "guide").with_field("lang", "id"),
+        doc("d4", "Cooking rice well", "Rinse the rice, rest it after cooking, and season the water.")
+            .with_field("kind", "notes").with_field("lang", "en"),
+        doc("d5", "Index persistence", "Store documents as JSON and rebuild the inverted index on load.")
+            .with_field("kind", "guide").with_field("lang", "en"),
+    ]
+}
+
+fn show(label: str, result: SearchResult) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${label}: total=${result.total}\n")?
+    for hit in result.hits {
+        std.sys.Stdio.write_out("  ${hit.id} score=${hit.score} ${hit.title}\n")?
+    }
+    for facet in result.facets {
+        std.sys.Stdio.write_out("  facet ${facet.field}=${facet.value} count=${facet.count}\n")?
+    }
+}
+
+fn example() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let idx = Index.new()
+    let added = idx.add_all(catalog())
+    if added is .Err(msg) {
+        std.sys.Stdio.write_out("index error: ${msg}\n")?
+        return
+    }
+    std.sys.Stdio.write_out("documents=${idx.doc_count()} terms=${idx.term_count()}\n")?
+    show("blood", idx.search(query("blood").facet("kind").facet("lang")))?
+    show("inverted index", idx.search(query("inverted index").require_all(true)))?
+    show("prefix rank", idx.search(query("rank").prefix(true)))?
+    show("fuzzy serch", idx.search(query("serch").fuzzy(1)))?
+    show("guide + blood", idx.search(query("blood").filter("kind", "guide")))?
+    std.sys.Stdio.write_out("suggest rank: ${std.text.join(idx.suggest("rank", 5), ", ")}\n")?
+    show("blood page 2", idx.search(query("blood").limit(1).offset(1)))?
+    let restored = Index.from_json(idx.to_json())
+    if restored is .Ok(back) {
+        show("after json round trip", back.search(query("blood")))?
+    }
+    idx.save("bloodstack-search-index.json")?
+    let loaded = Index.load("bloodstack-search-index.json")?
+    if loaded is .Ok(back) {
+        let first = back.get("d1")
+        if first is .Some(d) {
+            std.sys.Stdio.write_out("loaded from file: documents=${back.doc_count()} d1=${d.title}\n")?
+        }
+    }
+}
+
+// Deterministic corpus: a fixed vocabulary, an LCG picking words, so
+// every run benchmarks the same documents and queries.
+fn bench_corpus(count: u64) -> Vec<Document> {
+    let vocab = ["search", "index", "ranking", "document", "query", "token",
+        "posting", "frequency", "length", "score", "prefix", "fuzzy",
+        "filter", "facet", "catalog", "guide", "language", "program",
+        "effect", "owner", "memory", "vector", "table", "field",
+        "value", "result", "engine", "corpus", "term", "weight",
+        "store", "load", "json", "text", "word", "page",
+        "chapter", "example", "note", "system"]
+    let docs = Vec.new<Document>()
+    let state: u64 = 123456789
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        let title = ""
+        let body = ""
+        let w: u64 = 0
+        loop {
+            if w >= 64 { break }
+            state = (state * 1103515245 + 12345) % 2147483648
+            let word = vocab[(state / 65536) % vocab.len()]
+            if w < 4 {
+                if !title.is_empty() { title.push(" ") }
+                title.push(word)
+            } else {
+                if !body.is_empty() { body.push(" ") }
+                body.push(word)
+            }
+            w = w + 1
+        }
+        docs.push(doc("doc-${i}", title, body)
+            .with_field("kind", if i % 3 == 0 { "guide" } else { "notes" }))
+        i = i + 1
+    }
+    docs
+}
+
+fn bench() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let docs = bench_corpus(1000)
+    let queries = ["search index", "ranking document", "prefix fuzzy",
+        "json store load", "language program effect", "facet filter",
+        "token frequency length", "corpus term weight"]
+    let rounds: u64 = 25
+
+    let build_timer = std.time.Timer.start()
+    let idx = Index.new()
+    let _ = idx.add_all(docs)
+    let build_ms = build_timer.elapsed_ms()
+
+    let indexed_timer = std.time.Timer.start()
+    let indexed_hits: u64 = 0
+    let r: u64 = 0
+    loop {
+        if r >= rounds { break }
+        for text in queries {
+            indexed_hits = indexed_hits + idx.search_text(text, 10).len()
+        }
+        r = r + 1
+    }
+    let indexed_ms = indexed_timer.elapsed_ms()
+
+    let naive_timer = std.time.Timer.start()
+    let naive_hits: u64 = 0
+    r = 0
+    loop {
+        if r >= rounds { break }
+        for text in queries {
+            naive_hits = naive_hits + naive_search(docs, text, 10).len()
+        }
+        r = r + 1
+    }
+    let naive_ms = naive_timer.elapsed_ms()
+
+    // The two paths score identically, so their top hits must agree.
+    let agree = true
+    for text in queries {
+        let fast = idx.search_text(text, 10)
+        let slow = naive_search(docs, text, 10)
+        if fast.len() != slow.len() { agree = false }
+        let i: u64 = 0
+        loop {
+            if i >= fast.len() || i >= slow.len() { break }
+            if fast[i].id != slow[i].id { agree = false }
+            i = i + 1
+        }
+    }
+
+    let total_queries = rounds * queries.len()
+    std.sys.Stdio.write_out("corpus documents=${docs.len()} terms=${idx.term_count()} queries=${total_queries}\n")?
+    std.sys.Stdio.write_out("index build ms=${build_ms}\n")?
+    std.sys.Stdio.write_out("indexed ms=${indexed_ms} hits=${indexed_hits}\n")?
+    std.sys.Stdio.write_out("naive ms=${naive_ms} hits=${naive_hits}\n")?
+    if indexed_ms > 0 {
+        let ratio = naive_ms.to_f64() / indexed_ms.to_f64()
+        std.sys.Stdio.write_out("naive/indexed ratio=${ratio}\n")?
+    }
+    std.sys.Stdio.write_out("top hits agree=${agree}\n")?
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let bench_mode = false
+    for arg in args { if arg == "bench" { bench_mode = true } }
+    if bench_mode {
+        bench()?
+    } else {
+        example()?
+    }
+}
