@@ -1,7 +1,7 @@
 /// Full-text search in pure Blood: inverted index, BM25 ranking, prefix and fuzzy matching, filters, facets, and JSON persistence.
 Package {
     name: "bloodstack_search"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: []
     deps: []
 }
