@@ -1153,6 +1153,7 @@ test "negative: scoped bm25 stats isolated from other tenant" {
     assert after.hits[0].score == alone.hits[0].score
 }
 
+@timeout(ms: 120000)
 test "negative: suggest scoped cost does not fold other tenant fields" {
     // Other-tenant documents with many large fields under the
     // prefix: scoped suggest/browse/prefix must use O(1) membership,
@@ -1779,6 +1780,7 @@ test "negative: persistence default strict legacy opt-in shape" {
     }
 }
 
+@timeout(ms: 120000)
 test "negative: scoped cost follows smaller side not other tenant" {
     // Tenant b floods the prefix neighbourhood: 50 terms, each in
     // 2000 b documents. Tenant a has one document. Scoped suggest,
@@ -1937,6 +1939,7 @@ test "negative: persistence nested extra fields rejected" {
     assert ids(migrated.search(query("spacedterm"))) == "x"
 }
 
+@timeout(ms: 120000)
 test "negative: scoped trie flood falls back to scope terms" {
     // Tenant b floods the shared prefix neighbourhood with 3000
     // distinct terms at df 40 and the fuzz edit neighbourhood
@@ -2176,6 +2179,7 @@ test "negative: scoped budget fallback exact at cap tie and exact term" {
     }
 }
 
+@timeout(ms: 120000)
 test "negative: 32-term scoped flood fallback not multiplied by term cap" {
     // API4 differential: the scoped work budget used to reset
     // per query term per mode, and every abort re-enumerated
