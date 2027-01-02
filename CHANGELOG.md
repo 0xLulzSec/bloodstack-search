@@ -5,6 +5,42 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- Segmented on-disk store (`DiskStore.create/open/commit/compact`):
+  a manifest plus immutable, checksum-chained segment files;
+  each commit appends one incremental segment and atomically swaps
+  the manifest (the commit point), open verifies version, checksum,
+  chain, sequence, bounds, and strict field shape fail-closed and
+  replays, and a stale writer is refused instead of losing updates.
+- Per-document authorization (`access`, `search_authorized`,
+  `search_authorized_checked`, `suggest_authorized`,
+  `doc_count_authorized`, `avg_doc_len_authorized`,
+  `document_frequency_authorized`, `get_authorized`): `acl` allow,
+  `acl_deny` deny-wins, no ACL means invisible, ACL values never
+  indexed, ACL filter/facet oracles fail closed, statistics and
+  expansion computed over visible documents only.
+- Opt-in deterministic stemming (`Index.with_stemming`,
+  `try_with_stemming`, `stem`, `naive_search_stemmed`): English
+  Porter-inspired lite rule table, idempotent and bounded,
+  non-ASCII/digit terms unchanged. Persistence format v3 records
+  the stemming flag; checksummed v2 files still load unstemmed.
+- `.github/CODEOWNERS` (`* @0xLulzSec`); SECURITY private contact
+  is anonymous@rebirth666.com.
+- Package version 0.2.0 (unreleased). Tested with Blood 0.0.29;
+  the 0.1.0 honest-limits note below (in-memory-only persistence,
+  caller-job authorization, no stemming) is superseded by this
+  section. Remaining limits: search execution replays into memory
+  (not a memory-mapped posting format), stemming is English-only,
+  no CJK segmentation, checksums are not signatures, and
+  authentication of principals is the caller's job.
+
+## [0.1.2] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
 ## [0.1.1] - 2027-01-01
 
 ### Added

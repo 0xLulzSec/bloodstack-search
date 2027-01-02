@@ -435,7 +435,7 @@ test "negative: id and field validation" {
 test "negative: persistence checksum and legacy" {
     let idx = sample()
     let text = idx.to_json()
-    assert text.contains("\"version\":2")
+    assert text.contains("\"version\":3")
     assert text.contains("\"checksum\"")
     let tampered = text.replace("Search engines", "Hacked engines")
     assert Index.from_json(tampered) is .Err(_)
@@ -1965,14 +1965,14 @@ test "negative: scoped trie flood falls back to scope terms" {
         body.push("shared${j} ")
         j = j + 1
     }
-    let letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let letters = ["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z","0","1","2","3","4","5","6","7","8","9"]
     let x: u64 = 0
     loop {
         if x >= letters.len() { break }
         let y: u64 = 0
         loop {
             if y >= letters.len() { break }
-            body.push("fuzz${letters[x..x + 1]}${letters[y..y + 1]} ")
+            body.push("fuzz${letters[x]}${letters[y]} ")
             y = y + 1
         }
         x = x + 1
@@ -2102,14 +2102,14 @@ test "negative: scoped budget fallback exact at cap tie and exact term" {
         flood.push("sharedf${j} ")
         j = j + 1
     }
-    let letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let letters = ["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z","0","1","2","3","4","5","6","7","8","9"]
     let x: u64 = 0
     loop {
         if x >= letters.len() { break }
         let y: u64 = 0
         loop {
             if y >= letters.len() { break }
-            flood.push("fuzztf${letters[x..x + 1]}${letters[y..y + 1]} ")
+            flood.push("fuzztf${letters[x]}${letters[y]} ")
             y = y + 1
         }
         x = x + 1
@@ -2219,14 +2219,14 @@ test "negative: 32-term scoped flood fallback not multiplied by term cap" {
         flood.push("shared${j} ")
         j = j + 1
     }
-    let letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let letters = ["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z","0","1","2","3","4","5","6","7","8","9"]
     let x: u64 = 0
     loop {
         if x >= letters.len() { break }
         let y: u64 = 0
         loop {
             if y >= letters.len() { break }
-            flood.push("fuzz${letters[x..x + 1]}${letters[y..y + 1]} ")
+            flood.push("fuzz${letters[x]}${letters[y]} ")
             y = y + 1
         }
         x = x + 1
@@ -2373,4 +2373,424 @@ test "negative: work counter discriminates flooded from scoped walk" {
     let browse = idx.search_counted(query(""))
     assert browse.0.total == 44
     assert browse.1 > 44
+}
+
+
+// ---------- stemming / authz / disk store (honest-limit lane) ----------
+
+test "stemming deterministic rule table" {
+    // Porter-inspired lite table, pinned exactly.
+    assert stem("ranking") == "rank"
+    assert stem("rankings") == "rank"
+    assert stem("ranked") == "rank"
+    assert stem("searching") == "search"
+    assert stem("searches") == "search"
+    assert stem("searched") == "search"
+    assert stem("running") == "run"
+    assert stem("hopping") == "hop"
+    assert stem("falling") == "fall"
+    assert stem("hissing") == "hiss"
+    assert stem("making") == "make"
+    assert stem("filing") == "file"
+    assert stem("failing") == "fail"
+    assert stem("agreed") == "agree"
+    assert stem("ponies") == "poni"
+    assert stem("ties") == "tie"
+    assert stem("caresses") == "caress"
+    assert stem("classes") == "class"
+    assert stem("boxes") == "box"
+    assert stem("watches") == "watch"
+    assert stem("cats") == "cat"
+    assert stem("studies") == "studi"
+    assert stem("study") == "studi"
+    assert stem("happy") == "happi"
+    assert stem("happily") == "happi"
+    assert stem("happiness") == "happi"
+    assert stem("quickly") == "quick"
+    assert stem("relational") == "relate"
+    assert stem("organization") == "organize"
+    assert stem("darkness") == "dark"
+    assert stem("hopeful") == "hope"
+    assert stem("hopeless") == "hope"
+    assert stem("readable") == "read"
+    assert stem("bigger") == "big"
+    assert stem("biggest") == "big"
+    assert stem("teacher") == "teacher"
+    // Protected and short words stay whole.
+    assert stem("class") == "class"
+    assert stem("status") == "status"
+    assert stem("analysis") == "analysis"
+    assert stem("news") == "news"
+    assert stem("gas") == "gas"
+    assert stem("sky") == "sky"
+    assert stem("rank") == "rank"
+    // Case folds; digits and non-ASCII are identity, never mangled.
+    assert stem("Ranking") == "rank"
+    assert stem("RANKINGS") == "rank"
+    assert stem("bm25") == "bm25"
+    assert stem("rank2ing") == "rank2ing"
+    assert stem("café") == "café"
+    assert stem("pencarian") == "pencarian"
+    assert stem("") == ""
+    assert stem("a") == "a"
+}
+
+test "negative: stemming idempotent and bounded on generated forms" {
+    // Every generated suffix combination stems idempotently, to a
+    // non-empty stem no longer than the input: a stemmer that
+    // oscillated or emptied a term would desync index and query.
+    let roots = ["rank", "search", "hope", "happy", "study", "class",
+        "box", "watch", "make", "run", "dark", "quick", "relate",
+        "organize", "poni", "caress", "status", "teacher", "big"]
+    let suffixes = ["", "s", "es", "ing", "ed", "ly", "ness", "ful",
+        "less", "able", "er", "est", "ies", "ings", "edly", "ingly"]
+    for root in roots {
+        for suffix in suffixes {
+            let word = "${root}${suffix}"
+            let once = stem(word)
+            assert once.len() >= 3
+            assert once.len() <= word.len()
+            assert stem(once) == once
+            assert stem(word) == once
+        }
+    }
+}
+
+test "stemming index conflates, default index does not" {
+    let plain = Index.new()
+    let _ = plain.add(doc("a", "Ranking notes", "ranked results"))
+    assert plain.search(query("rank")).total == 0
+    assert !plain.stemming_enabled()
+    let idx = Index.with_stemming(1.2, 0.75, true, true)
+    assert idx.stemming_enabled()
+    let _ = idx.add(doc("a", "Ranking notes", "ranked results"))
+    let _ = idx.add(doc("b", "Cooking", "rice and water"))
+    assert ids(idx.search(query("rank"))) == "a"
+    assert ids(idx.search(query("rankings"))) == "a"
+    assert ids(idx.search(query("ranked"))) == "a"
+    assert std.text.join(idx.search(query("rankings")).hits[0].matched, ",") == "rank"
+    assert idx.document_frequency("rankings") == 1
+    assert idx.suggest("ranking", 5).contains("rank")
+    assert idx.suggest("ran", 5).contains("rank")
+    // Toggling the public field after construction cannot desync.
+    idx.stemming = false
+    assert idx.stemming_enabled()
+    assert ids(idx.search(query("rankings"))) == "a"
+    // Naive stemmed baseline agrees hit for hit.
+    let docs: Vec<Document> = [
+        doc("a", "Ranking notes", "ranked results"),
+        doc("b", "Cooking", "rice and water"),
+    ]
+    let naive = naive_search_stemmed(docs, "rankings", 10)
+    assert naive.len() == 1
+    assert naive[0].id == "a"
+    assert naive_search(docs, "rankings", 10).is_empty()
+}
+
+test "stemming persists in format v3, v2 loads unstemmed" {
+    let idx = Index.with_stemming(1.2, 0.75, true, true)
+    let _ = idx.add(doc("a", "Ranking", "ranked"))
+    let text = idx.to_json()
+    assert text.contains("\"version\":3")
+    assert text.contains("\"stemming\":true")
+    let loaded = Index.from_json(text)
+    assert loaded is .Ok(_)
+    let restored = match loaded { .Ok(v) => v, .Err(_) => Index.new() }
+    assert restored.stemming_enabled()
+    assert ids(restored.search(query("rank"))) == "a"
+    // Flipping the stemming flag breaks the checksum: no silent
+    // downgrade of a stemming index to an unstemmed one.
+    assert Index.from_json(text.replace("\"stemming\":true", "\"stemming\":false")) is .Err(_)
+    // A checksummed v2 payload still loads, stemming off.
+    let payload = Persisted {
+        version: 2, k1: 1.2, b: 0.75, stopwords: true,
+        documents: [doc("x", "Ranking", "ranked")],
+    }
+    let v2 = std.json.encode(PersistedV2 {
+        version: 2, k1: 1.2, b: 0.75, stopwords: true,
+        documents: payload.documents.clone(),
+        checksum: payload_checksum(payload),
+    })
+    let loaded_v2 = Index.from_json(v2)
+    assert loaded_v2 is .Ok(_)
+    let restored_v2 = match loaded_v2 { .Ok(v) => v, .Err(_) => Index.new() }
+    assert !restored_v2.stemming_enabled()
+    assert restored_v2.search(query("rank")).total == 0
+    assert ids(restored_v2.search(query("ranking"))) == "x"
+    // Renumbering v3 to v2 without the field fails closed.
+    assert Index.from_json(text.replace("\"version\":3", "\"version\":2")) is .Err(_)
+}
+
+fn auth_sample() -> Index {
+    let idx = Index.new()
+    let _ = idx.add(doc("pub", "Search guide", "sharedterm publiconly")
+        .with_field("acl", "public").with_field("kind", "guide"))
+    let _ = idx.add(doc("alice-doc", "Search notes", "sharedterm aliceonly")
+        .with_field("acl", "alice").with_field("kind", "notes"))
+    let _ = idx.add(doc("team-doc", "Search team", "sharedterm teamonly")
+        .with_field("acl", "team-eng").with_field("acl", "alice")
+        .with_field("kind", "notes"))
+    let _ = idx.add(doc("denied-doc", "Search secret", "sharedterm deniedonly")
+        .with_field("acl", "alice").with_field("acl_deny", "alice")
+        .with_field("kind", "secret"))
+    let _ = idx.add(doc("noacl-doc", "Search hidden", "sharedterm noaclonly")
+        .with_field("kind", "hidden"))
+    idx
+}
+
+test "authz per-document fail closed" {
+    let idx = auth_sample()
+    let alice = access(["alice"])
+    // Hits, total, and browsing see only alice-visible documents:
+    // denied (deny wins) and no-ACL documents are invisible.
+    assert ids(idx.search_authorized(alice, query("sharedterm").limit(10))) == "alice-doc,team-doc"
+    assert idx.search_authorized(alice, query("sharedterm")).total == 2
+    assert idx.search_authorized(alice, query("").limit(10)).total == 2
+    assert idx.search_authorized(alice, query("deniedonly")).total == 0
+    assert idx.search_authorized(alice, query("noaclonly")).total == 0
+    assert idx.search_authorized(alice, query("publiconly")).total == 0
+    // Public only when the caller deliberately includes it.
+    let pub = access([PUBLIC_PRINCIPAL])
+    assert ids(idx.search_authorized(pub, query("sharedterm"))) == "pub"
+    // Union of principals, case-folded.
+    let both = access(["ALICE", "public"])
+    assert idx.search_authorized(both, query("sharedterm").limit(10)).total == 3
+    assert idx.doc_count_authorized(alice) == 2
+    assert idx.document_frequency_authorized(alice, "sharedterm") == 2
+    assert idx.document_frequency_authorized(alice, "deniedonly") == 0
+    assert idx.avg_doc_len_authorized(alice) > 0.0
+    // get_authorized: denied and missing are indistinguishable.
+    assert idx.get_authorized(alice, "alice-doc") is .Some(_)
+    assert idx.get_authorized(alice, "denied-doc") is .None
+    assert idx.get_authorized(alice, "noacl-doc") is .None
+    assert idx.get_authorized(alice, "missing") is .None
+    // Facets count visible documents only.
+    let faceted = idx.search_authorized(alice, query("sharedterm").facet("kind"))
+    assert faceted.facets.len() == 1
+    assert faceted.facets[0].value == "notes"
+    assert faceted.facets[0].count == 2
+}
+
+test "negative: authz invalid context and acl oracles fail closed" {
+    let idx = auth_sample()
+    // Empty, invalid, and oversized contexts authorize nothing;
+    // a bad entry poisons the whole context, never partial serve.
+    assert idx.search_authorized(access([]), query("sharedterm")).total == 0
+    assert idx.search_authorized(access([""]), query("sharedterm")).total == 0
+    assert idx.search_authorized(access(["alice", " alice"]), query("sharedterm")).total == 0
+    assert idx.search_authorized(access(["alice\u{200b}"]), query("sharedterm")).total == 0
+    assert idx.search_authorized_checked(access([]), query("x")) is .Err(_)
+    assert idx.search_authorized_checked(access(["alice", ""]), query("x")) is .Err(_)
+    let big = access(["alice"])
+    let i: u64 = 0
+    loop {
+        if i >= MAX_PRINCIPALS { break }
+        big = big.with_principal("p${i}")
+        i = i + 1
+    }
+    assert idx.search_authorized(big, query("sharedterm")).total == 0
+    assert idx.doc_count_authorized(access([])) == 0
+    assert idx.suggest_authorized(access([]), "shared", 5).is_empty()
+    // ACL filter/facet oracles fail closed / are suppressed.
+    assert idx.search_authorized(access(["alice"]),
+        query("sharedterm").filter("acl", "team-eng")).total == 0
+    assert idx.search_authorized_checked(access(["alice"]),
+        query("sharedterm").filter("ACL_DENY", "alice")) is .Err(_)
+    let faceted = idx.search_authorized(access(["alice"]),
+        query("sharedterm").facet("acl").facet("acl_deny").facet("kind"))
+    for facet in faceted.facets {
+        assert facet.field == "kind"
+    }
+    // Principal ids are not indexed terms: no suggest/df oracle.
+    assert idx.document_frequency("alice") == 0
+    assert !idx.suggest("ali", 10).contains("alice")
+    assert idx.suggest_authorized(access(["alice"]), "denied", 5).is_empty()
+    assert idx.suggest_authorized(access(["alice"]), "shared", 5).contains("sharedterm")
+    // Prefix/fuzzy expansion cannot reach unauthorized terms.
+    assert idx.search_authorized(access(["alice"]),
+        query("denied").prefix(true)).total == 0
+    assert idx.search_authorized(access(["alice"]),
+        query("noaclonly").fuzzy(1)).total == 0
+    assert idx.search_authorized(access(["alice"]),
+        query("aliceonl").prefix(true)).total == 1
+}
+
+test "authz scores match visible-only index" {
+    // BM25 statistics are gate-only: flooding the index with
+    // unauthorized documents cannot move authorized scores.
+    let idx = auth_sample()
+    let before = idx.search_authorized(access(["alice"]), query("sharedterm"))
+    let i: u64 = 0
+    loop {
+        if i >= 50 { break }
+        let _ = idx.add(doc("flood${i}", "sharedterm sharedterm",
+            "sharedterm sharedterm sharedterm")
+            .with_field("acl", "mallory"))
+        i = i + 1
+    }
+    let after = idx.search_authorized(access(["alice"]), query("sharedterm"))
+    assert after.total == before.total
+    assert ids(after) == ids(before)
+    assert after.hits[0].score == before.hits[0].score
+    assert after.hits[1].score == before.hits[1].score
+    // And equal a fresh index of only the visible documents.
+    let solo = Index.new()
+    let _ = solo.add(doc("alice-doc", "Search notes", "sharedterm aliceonly")
+        .with_field("acl", "alice").with_field("kind", "notes"))
+    let _ = solo.add(doc("team-doc", "Search team", "sharedterm teamonly")
+        .with_field("acl", "team-eng").with_field("acl", "alice")
+        .with_field("kind", "notes"))
+    let solo_result = solo.search(query("sharedterm"))
+    assert ids(solo_result) == ids(after)
+    assert solo_result.hits[0].score == after.hits[0].score
+}
+
+fn must_store(move result: Result<DiskStore, str>) -> DiskStore {
+    match result {
+        .Ok(v) => v,
+        .Err(msg) => {
+            assert msg == ""
+            DiskStore {
+                dir: "", generation: 0, next_seq: 1, head: "", base: "",
+                segments: Vec.new<SegmentRef>(), index: Index.new(),
+                pending: Vec.new<SegmentOp>(),
+            }
+        }
+    }
+}
+
+test "disk store commit reopen compact" {
+    provide { std.sys.MemFs } {
+        let store = must_store(DiskStore.create("store", 1.2, 0.75, true, true)?)
+        assert store.generation() == 0
+        assert store.segment_count() == 0
+        let _ = store.add(doc("a", "Ranking", "ranked results")
+            .with_field("acl", "alice"))
+        let _ = store.add(doc("b", "Cooking", "rice"))
+        assert store.pending_count() == 2
+        assert store.doc_count() == 2
+        let committed = store.commit()?
+        assert committed is .Ok(1)
+        assert store.segment_count() == 1
+        assert store.pending_count() == 0
+        // Incremental second segment: remove + add.
+        assert store.remove("b")
+        assert !store.remove("b")
+        let _ = store.add(doc("c", "Searching", "searched terms"))
+        let committed2 = store.commit()?
+        assert committed2 is .Ok(2)
+        assert store.segment_count() == 2
+        // Reopen: replay verifies chain, stemming preserved.
+        let back = must_store(DiskStore.open("store")?)
+        assert back.generation() == 2
+        assert back.doc_count() == 2
+        assert ids(back.search(query("rank"))) == "a"
+        assert ids(back.search_authorized(access(["alice"]), query("rank"))) == "a"
+        assert back.search_authorized(access(["mallory"]), query("rank")).total == 0
+        // Uncommitted work is discarded by reopen.
+        let _ = back.add(doc("d", "Pending", "pendingonly"))
+        let back2 = must_store(DiskStore.open("store")?)
+        assert back2.doc_count() == 2
+        assert back2.search(query("pendingonly")).total == 0
+        // Compact folds pending and drops to one segment.
+        let _ = back2.add(doc("d", "Pending", "pendingonly"))
+        let compacted = back2.compact()?
+        assert compacted is .Ok(_)
+        assert back2.segment_count() == 1
+        assert back2.pending_count() == 0
+        let back3 = must_store(DiskStore.open("store")?)
+        assert back3.doc_count() == 3
+        assert ids(back3.search(query("pendingonly"))) == "d"
+        assert ids(back3.search(query("rank"))) == "a"
+        // Create/open intent separation.
+        assert DiskStore.create("store", 1.2, 0.75, true, false)? is .Err(_)
+        assert DiskStore.open("missing-store")? is .Err(_)
+        std.sys.Fs.write_atomic("foreign.txt", std.bytes.of_str("x"))?
+        std.sys.Fs.make_dir_all("foreign")?
+        std.sys.Fs.write_atomic("foreign/file.txt", std.bytes.of_str("x"))?
+        assert DiskStore.create("foreign", 1.2, 0.75, true, false)? is .Err(_)
+    }
+}
+
+test "negative: disk store tamper fails closed" {
+    provide { std.sys.MemFs } {
+        let store = must_store(DiskStore.create("store", 1.2, 0.75, true, false)?)
+        let _ = store.add(doc("a", "Alpha", "alphaonly")
+            .with_field("acl", "alice"))
+        let _ = store.commit()?
+        let _ = store.add(doc("b", "Beta", "betaonly"))
+        let _ = store.commit()?
+        assert DiskStore.open("store")? is .Ok(_)
+        // Tampered segment document: checksum mismatch.
+        let seg = std.sys.Fs.read_text("store/seg-1.json")?
+        std.sys.Fs.write_atomic("store/seg-1.json",
+            std.bytes.of_str(seg.replace("alphaonly", "hackedonly")))?
+        assert DiskStore.open("store")? is .Err(_)
+        std.sys.Fs.write_atomic("store/seg-1.json", std.bytes.of_str(seg))?
+        assert DiskStore.open("store")? is .Ok(_)
+        // Tampered ACL in a segment is equally refused.
+        std.sys.Fs.write_atomic("store/seg-1.json",
+            std.bytes.of_str(seg.replace("alice", "mallory")))?
+        assert DiskStore.open("store")? is .Err(_)
+        std.sys.Fs.write_atomic("store/seg-1.json", std.bytes.of_str(seg))?
+        // Truncated segment.
+        std.sys.Fs.write_atomic("store/seg-2.json",
+            std.bytes.of_str("{\"version\":1"))?
+        assert DiskStore.open("store")? is .Err(_)
+        // Missing segment.
+        std.sys.Fs.remove("store/seg-2.json")?
+        assert DiskStore.open("store")? is .Err(_)
+        // Tampered manifest generation: checksum mismatch.
+        let manifest = std.sys.Fs.read_text("store/MANIFEST")?
+        std.sys.Fs.write_atomic("store/MANIFEST",
+            std.bytes.of_str(manifest.replace("\"generation\":2", "\"generation\":9")))?
+        assert DiskStore.open("store")? is .Err(_)
+        // Unknown manifest field rides along nowhere.
+        std.sys.Fs.write_atomic("store/MANIFEST",
+            std.bytes.of_str(manifest.replace("\"version\":1", "\"version\":1,\"evil\":1")))?
+        assert DiskStore.open("store")? is .Err(_)
+        // Unknown format version.
+        std.sys.Fs.write_atomic("store/MANIFEST",
+            std.bytes.of_str(manifest.replace("\"version\":1", "\"version\":99")))?
+        assert DiskStore.open("store")? is .Err(_)
+        std.sys.Fs.write_atomic("store/MANIFEST", std.bytes.of_str(manifest))?
+        // Segment 2 is still missing: still closed.
+        assert DiskStore.open("store")? is .Err(_)
+        // A symlinked segment is refused even when its target
+        // holds plausible bytes: links never leave the store.
+        std.sys.Fs.write_atomic("outside.json", std.bytes.of_str(seg))?
+        std.sys.Fs.symlink("../outside.json", "store/seg-2.json")?
+        assert DiskStore.open("store")? is .Err(_)
+    }
+}
+
+test "negative: disk store orphan and stale writer" {
+    provide { std.sys.MemFs } {
+        let store = must_store(DiskStore.create("store", 1.2, 0.75, true, false)?)
+        let _ = store.add(doc("a", "Alpha", "alphaonly"))
+        let _ = store.commit()?
+        // Orphan segment past the manifest (crash before commit
+        // point) is ignored, never replayed.
+        std.sys.Fs.write_atomic("store/seg-2.json",
+            std.bytes.of_str("{\"version\":1,\"seq\":2,\"base\":\"x\",\"ops\":[],\"checksum\":\"y\"}"))?
+        let back = must_store(DiskStore.open("store")?)
+        assert back.doc_count() == 1
+        // Two sessions: first commit wins, stale writer refused
+        // with pending intact, no lost update.
+        let other = must_store(DiskStore.open("store")?)
+        let _ = back.add(doc("b", "Beta", "betaonly"))
+        let _ = other.add(doc("c", "Gamma", "gammaonly"))
+        assert back.commit()? is .Ok(_)
+        assert other.commit()? is .Err(_)
+        assert other.pending_count() == 1
+        let final = must_store(DiskStore.open("store")?)
+        assert final.doc_count() == 2
+        assert ids(final.search(query("betaonly"))) == "b"
+        assert final.search(query("gammaonly")).total == 0
+        // Clear is a recorded, replayable operation.
+        assert final.clear() is .Ok(_)
+        assert final.commit()? is .Ok(_)
+        let cleared = must_store(DiskStore.open("store")?)
+        assert cleared.doc_count() == 0
+    }
 }

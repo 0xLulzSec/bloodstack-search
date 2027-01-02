@@ -19,12 +19,22 @@ namespace bloodstack_search
 // dropping a restrictive filter would broaden the query (an ACL
 // filter appended after attacker-supplied ones must never vanish);
 // `search_checked` rejects over-limit input instead. `search_scoped` /
-// `suggest_scoped` force a caller-supplied tenant/ACL filter that the
-// query itself cannot remove. Persistence v2 carries a BLAKE3 checksum
-// over the canonical payload, `save` writes atomically, and `load`
-// reads with a byte bound; legacy v1 files (no checksum) load only
-// through the explicit `from_json_legacy` / `load_legacy` opt-in, so
-// stripping the checksum cannot downgrade a default caller.
+// `suggest_scoped` force a caller-supplied tenant filter that the
+// query itself cannot remove, and the `search_authorized` family
+// enforces per-document ACLs (acl allow, acl_deny deny-wins, no ACL
+// means invisible, invalid principal set authorizes nothing) over
+// hits, totals, facets, expansion, and BM25 statistics alike.
+// Opt-in stemming (Index.with_stemming) applies the deterministic
+// stem() rule table to documents and queries on both sides.
+// Persistence v3 carries a BLAKE3 checksum over the canonical
+// payload (v2 checksummed files still load, stemming off), `save`
+// writes atomically, and `load` reads with a byte bound; legacy v1
+// files (no checksum) load only through the explicit
+// `from_json_legacy` / `load_legacy` opt-in, so stripping the
+// checksum cannot downgrade a default caller. DiskStore is the
+// segmented on-disk form: incremental checksum-chained segments
+// under an atomically swapped manifest, verified fail-closed and
+// replayed at open.
 // Opt-in signed persistence (to_json_signed/from_json_signed) MACs
 // the payload with HMAC-SHA256 for files crossing a trust boundary,
 // overlapping expansions score once at their highest weight, and
@@ -78,7 +88,7 @@ namespace bloodstack_search
 
 pub const TITLE_WEIGHT: u64 = 3
 pub const MAX_EXPANSIONS: u64 = 32
-pub const FORMAT_VERSION: u64 = 2
+pub const FORMAT_VERSION: u64 = 3
 
 pub const MAX_QUERY_BYTES: u64 = 4096
 pub const MAX_QUERY_TERMS: u64 = 32
@@ -97,7 +107,7 @@ pub const MAX_FIELD_VALUE_BYTES: u64 = 16384
 pub const MAX_FIELDS_PER_DOCUMENT: u64 = 64
 pub const MAX_TOKEN_BYTES: u64 = 128
 pub const MAX_INDEX_JSON_BYTES: u64 = 67108864
-// Signed envelope: the v2 payload rides as an escaped JSON string,
+// Signed envelope: the payload rides as an escaped JSON string,
 // so allow roughly twice the payload bound plus envelope overhead.
 pub const MAX_SIGNED_INDEX_JSON_BYTES: u64 = 134225920
 pub const MIN_SIGNING_KEY_BYTES: u64 = 32
@@ -106,6 +116,22 @@ pub const MIN_SIGNING_KEY_BYTES: u64 = 32
 // the caller (or an attacker feeding it) sized the strings.
 pub const MAX_EDIT_DISTANCE_INPUT_BYTES: u64 = 1024
 pub const MAX_K1: f64 = 10.0
+// Per-document authorization: reserved field names. A document is
+// visible to an AccessContext only when one of its ACL_FIELD values
+// names one of the context principals and no ACL_DENY_FIELD value
+// does (deny wins). No ACL field means visible to nobody through
+// the authorized forms: fail closed, never public by default.
+// ACL values are never indexed as searchable text.
+pub const ACL_FIELD: str = "acl"
+pub const ACL_DENY_FIELD: str = "acl_deny"
+pub const PUBLIC_PRINCIPAL: str = "public"
+pub const MAX_PRINCIPALS: u64 = 64
+pub const MAX_PRINCIPAL_BYTES: u64 = 256
+// Segmented on-disk store bounds (DiskStore).
+pub const DISK_FORMAT_VERSION: u64 = 1
+pub const MAX_SEGMENTS: u64 = 1024
+pub const MAX_SEGMENT_OPS: u64 = 100000
+pub const MAX_MANIFEST_BYTES: u64 = 1048576
 
 @derive(std.Json)
 pub struct Field {
@@ -226,6 +252,80 @@ pub fn Query.filter(move q: Query, name: str, value: str) -> Query {
 pub fn Query.facet(move q: Query, name: str) -> Query {
     if q.facet_fields.len() < MAX_FACET_FIELDS { q.facet_fields.push(name.clone()) }
     q
+}
+
+// ---------- per-document authorization ----------
+//
+// AccessContext is the caller-asserted principal set for one
+// request (a user id plus group/role ids, and PUBLIC_PRINCIPAL
+// only when the caller deliberately serves public documents).
+// Authentication -- proving the caller is those principals -- is
+// the caller job; this package enforces authorization given the
+// set: a document is visible only when an ACL_FIELD value names
+// one of the principals and no ACL_DENY_FIELD value does (deny
+// wins). A document with no ACL field is visible to nobody
+// through the authorized forms. There is no public-by-default
+// and no partial context: an empty, oversized, or invalid
+// principal set fails closed (empty result, or an error from
+// the checked form) instead of silently dropping the bad entry
+// and serving the rest. Principals compare case-folded exactly
+// like field values, so Alice and alice are one principal while
+// a format-character lookalike is invalid, never a match.
+pub struct AccessContext {
+    pub principals: Vec<str>
+}
+
+pub fn access(principals: Vec<str>) -> AccessContext {
+    let out = Vec.new<str>()
+    for p in principals { out.push(p.clone()) }
+    AccessContext { principals: out }
+}
+
+// Append a principal. Overflow past MAX_PRINCIPALS records one
+// invalid marker instead of dropping the entry, so the context
+// fails closed rather than serving a truncated principal set
+// the caller believed was complete (same rule as Query.filter).
+pub fn AccessContext.with_principal(move a: AccessContext,
+    principal: str) -> AccessContext {
+    if a.principals.len() < MAX_PRINCIPALS {
+        a.principals.push(principal.clone())
+    } else if a.principals.len() == MAX_PRINCIPALS {
+        a.principals.push("")
+    }
+    a
+}
+
+fn valid_principal(p: str) -> bool {
+    !p.is_empty() && p.len() <= MAX_PRINCIPAL_BYTES
+        && p.trim() == p
+        && !has_control(p, false) && !has_format(p)
+        && !has_replacement(p)
+}
+
+fn access_problem(a: AccessContext) -> str {
+    if a.principals.is_empty() {
+        return "access context has no principals"
+    }
+    if a.principals.len() > MAX_PRINCIPALS {
+        return "access context has too many principals"
+    }
+    for p in a.principals {
+        if !valid_principal(p) { return "access principal is invalid" }
+    }
+    ""
+}
+
+// Case-folded, deduplicated principals. Callers validate first;
+// an invalid context normalizes to empty, which authorizes
+// nothing (fail closed even if a caller forgets to check).
+fn normalized_principals(a: AccessContext) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !access_problem(a).is_empty() { return out }
+    for p in a.principals {
+        let folded = fold_case(p)
+        if !out.contains(folded) { out.push(folded) }
+    }
+    out
 }
 
 // ---------- validation helpers ----------
@@ -1052,17 +1152,196 @@ pub fn is_stopword(term: str) -> bool {
     false
 }
 
+// ---------- stemming (opt-in, deterministic) ----------
+//
+// English Porter-inspired lite stemmer. It is a pure function of
+// the term: same input, same stem, on every machine and run, with
+// no dictionary, locale, or randomness. Only ASCII-letter terms
+// are stemmed (ASCII case is folded first); terms carrying digits
+// or non-ASCII letters are returned unchanged, so stemming never
+// mangles a term it does not understand (fail-safe identity).
+// Every strip keeps at least 3 bytes, so a stem is never empty
+// and never longer than its input, and stem(stem(x)) == stem(x)
+// for the rule table below (pinned by tests over a fixed corpus
+// plus generated suffix combinations). Rules apply in order, each
+// at most once: derivational suffixes, -ness/-ment/-ful/-less/
+// -able/-ible, -eed/-ing/-ed (with vowel requirement, double-
+// consonant dedupe except ll/ss/zz, and consonant-vowel-
+// consonant + e restoration), comparative -er/-est only when it
+// dedupes (bigger -> big, teacher stays teacher), -ly, -y -> -i
+// after a consonant, then plurals (sses -> ss, ies -> i/ie,
+// ss/us/is protected, final -s stripped). It is deliberately not
+// full Porter: irregular forms (went/go, children/child) do not
+// conflate, and non-English text is untouched.
+fn stem_is_vowel(byte: u8) -> bool {
+    byte == 97 || byte == 101 || byte == 105 || byte == 111 || byte == 117
+}
+
+fn stem_has_vowel(s: str, end: u64) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= end { break }
+        if stem_is_vowel(s.byte(i)) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn stem_cut(s: str, keep: u64) -> str {
+    s[0..keep].clone()
+}
+
+// Replace a suffix when the remaining stem stays at least min_keep
+// bytes; returns the input unchanged when the rule does not fire.
+fn stem_replace(s: str, suffix: str, replacement: str, min_keep: u64) -> str {
+    if s.ends_with(suffix) && s.len() - suffix.len() >= min_keep {
+        let out = stem_cut(s, s.len() - suffix.len())
+        out.push(replacement)
+        return out
+    }
+    s.clone()
+}
+
+fn stem_dedupe(s: str) -> str {
+    if s.len() >= 4 {
+        let last = s.byte(s.len() - 1)
+        if last == s.byte(s.len() - 2) && !stem_is_vowel(last)
+            && last != 108 && last != 115 && last != 122 {
+            return stem_cut(s, s.len() - 1)
+        }
+    }
+    s.clone()
+}
+
+pub fn stem(term: str) -> str {
+    if term.len() <= 3 { return term.clone() }
+    let i: u64 = 0
+    loop {
+        if i >= term.len() { break }
+        let byte = term.byte(i)
+        let letter = (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90)
+        if !letter { return term.clone() }
+        i = i + 1
+    }
+    let s = lower_ascii(term)
+    // Protected words whose final letters are not a suffix.
+    for w in ["news", "series", "species", "status", "analysis",
+        "business", "process", "access", "across", "always"] {
+        if s == w { return s }
+    }
+    // Plurals first, so rankings -> ranking -> rank below and
+    // studies -> studi meet their singular stems.
+    if s.ends_with("sses") {
+        s = stem_replace(s, "sses", "ss", 2)
+    } else if s.ends_with("ies") && s.len() > 4 {
+        s = stem_replace(s, "ies", "i", 3)
+    } else if s.ends_with("ies") && s.len() == 4 {
+        s = stem_replace(s, "ies", "ie", 1)
+    } else if s.ends_with("ches") || s.ends_with("shes")
+        || s.ends_with("xes") || s.ends_with("zes") || s.ends_with("ses") {
+        s = stem_cut(s, s.len() - 2)
+    } else if s.ends_with("ss") || s.ends_with("us") || s.ends_with("is") {
+        // Protected endings: class, status, analysis stay whole.
+    } else if s.ends_with("s") && s.len() > 3 {
+        s = stem_cut(s, s.len() - 1)
+    }
+    // Derivational suffixes, longest first.
+    s = stem_replace(s, "ational", "ate", 3)
+    s = stem_replace(s, "iveness", "ive", 3)
+    s = stem_replace(s, "fulness", "ful", 3)
+    s = stem_replace(s, "ousness", "ous", 3)
+    s = stem_replace(s, "ization", "ize", 3)
+    s = stem_replace(s, "tional", "tion", 3)
+    s = stem_replace(s, "biliti", "ble", 3)
+    s = stem_replace(s, "aliti", "al", 3)
+    s = stem_replace(s, "iviti", "ive", 3)
+    s = stem_replace(s, "ality", "al", 3)
+    s = stem_replace(s, "ation", "ate", 3)
+    s = stem_replace(s, "alism", "al", 3)
+    s = stem_replace(s, "ousli", "ous", 3)
+    s = stem_replace(s, "ator", "ate", 3)
+    // Nominal suffixes.
+    s = stem_replace(s, "ness", "", 3)
+    s = stem_replace(s, "ment", "", 4)
+    s = stem_replace(s, "able", "", 4)
+    s = stem_replace(s, "ible", "", 4)
+    s = stem_replace(s, "less", "", 3)
+    s = stem_replace(s, "ful", "", 3)
+    // Adverb -ly before verb suffixes, so rankedly -> ranked
+    // -> rank in one pass (idempotence). Length guard keeps
+    // apply/reply whole for the -y rule below.
+    if s.len() >= 6 { s = stem_replace(s, "ly", "", 3) }
+    // Verb suffixes.
+    if s.ends_with("eed") && s.len() > 4 {
+        s = stem_replace(s, "eed", "ee", 3)
+    } else if s.ends_with("ing") && s.len() - 3 >= 3
+        && stem_has_vowel(s, s.len() - 3) {
+        let base = stem_cut(s, s.len() - 3)
+        let deduped = stem_dedupe(base)
+        if deduped.len() != base.len() {
+            s = deduped
+        } else if base.len() >= 3
+            && !stem_is_vowel(base.byte(base.len() - 3))
+            && stem_is_vowel(base.byte(base.len() - 2))
+            && !stem_is_vowel(base.byte(base.len() - 1))
+            && base.byte(base.len() - 1) != 119
+            && base.byte(base.len() - 1) != 120
+            && base.byte(base.len() - 1) != 121 {
+            base.push("e")
+            s = base
+        } else {
+            s = base
+        }
+    } else if s.ends_with("ed") && s.len() - 2 >= 3
+        && stem_has_vowel(s, s.len() - 2) {
+        let base = stem_cut(s, s.len() - 2)
+        let deduped = stem_dedupe(base)
+        if deduped.len() != base.len() {
+            s = deduped
+        } else if base.len() >= 3
+            && !stem_is_vowel(base.byte(base.len() - 3))
+            && stem_is_vowel(base.byte(base.len() - 2))
+            && !stem_is_vowel(base.byte(base.len() - 1))
+            && base.byte(base.len() - 1) != 119
+            && base.byte(base.len() - 1) != 120
+            && base.byte(base.len() - 1) != 121 {
+            base.push("e")
+            s = base
+        } else {
+            s = base
+        }
+    }
+    // Comparatives only when stripping dedupes a double consonant.
+    if s.ends_with("est") && s.len() - 3 >= 3 {
+        let base = stem_cut(s, s.len() - 3)
+        let deduped = stem_dedupe(base)
+        if deduped.len() != base.len() { s = deduped }
+    } else if s.ends_with("er") && s.len() - 2 >= 3 {
+        let base = stem_cut(s, s.len() - 2)
+        let deduped = stem_dedupe(base)
+        if deduped.len() != base.len() { s = deduped }
+    }
+    // -y after a consonant.
+    if s.ends_with("y") && s.len() > 3
+        && !stem_is_vowel(s.byte(s.len() - 2)) {
+        s = stem_replace(s, "y", "i", 3)
+    }
+    if s.len() < 3 { return lower_ascii(term) }
+    s
+}
+
 fn bounded_text(text: str) -> str {
     if text.len() <= MAX_QUERY_BYTES { return text.clone() }
     text[0..text.floor_char_boundary(MAX_QUERY_BYTES)].clone()
 }
 
-fn query_terms(text: str, drop_stopwords: bool) -> Vec<str> {
+fn query_terms(text: str, drop_stopwords: bool, stemming: bool) -> Vec<str> {
     let out = Vec.new<str>()
     for t in tokenize(bounded_text(text)) {
         if drop_stopwords && is_stopword(t) { continue }
-        if !out.contains(t) {
-            out.push(t.clone())
+        let term = if stemming { stem(t) } else { t.clone() }
+        if !out.contains(term) {
+            out.push(term.clone())
             if out.len() >= MAX_QUERY_TERMS { break }
         }
     }
@@ -1265,7 +1544,12 @@ pub struct Index {
     pub k1: f64
     pub b: f64
     pub stopwords: bool
+    // Same snapshot rule as stopwords: toggling this after
+    // construction cannot desync queries from postings; the
+    // snapshot taken at construction governs both sides.
+    pub stemming: bool
     priv indexed_stopwords: bool
+    priv indexed_stemming: bool
 }
 
 pub fn Index.new() -> Index {
@@ -1275,6 +1559,16 @@ pub fn Index.new() -> Index {
 // Invalid parameters (NaN, infinite, k1 outside (0, MAX_K1], b outside
 // [0, 1]) fall back to the defaults, as before.
 pub fn Index.with_params(k1: f64, b: f64, stopwords: bool) -> Index {
+    Index.with_stemming(k1, b, stopwords, false)
+}
+
+// Stemming constructor: documents and queries are stemmed with
+// stem() on both sides, so ranking/rankings/ranked conflate to
+// rank while the default index keeps them distinct. The choice
+// is part of the persisted format (v3) and the DiskStore
+// manifest, so a reopened index stems exactly as it was built.
+pub fn Index.with_stemming(k1: f64, b: f64, stopwords: bool,
+    stemming: bool) -> Index {
     let idx = Index {
         docs: Vec.new<Document>(),
         alive: Vec.new<bool>(),
@@ -1295,7 +1589,9 @@ pub fn Index.with_params(k1: f64, b: f64, stopwords: bool) -> Index {
         k1: if valid_k1(k1) { k1 } else { 1.2 },
         b: if valid_b(b) { b } else { 0.75 },
         stopwords: stopwords,
+        stemming: stemming,
         indexed_stopwords: stopwords,
+        indexed_stemming: stemming,
     }
     idx.trie.push(trie_node())
     idx
@@ -1303,14 +1599,20 @@ pub fn Index.with_params(k1: f64, b: f64, stopwords: bool) -> Index {
 
 // Strict constructor: invalid parameters are an error, never a default.
 pub fn Index.try_with_params(k1: f64, b: f64, stopwords: bool) -> Result<Index, str> {
+    Index.try_with_stemming(k1, b, stopwords, false)
+}
+
+pub fn Index.try_with_stemming(k1: f64, b: f64, stopwords: bool,
+    stemming: bool) -> Result<Index, str> {
     if !valid_k1(k1) { return .Err("k1 must be finite and in (0, 10]") }
     if !valid_b(b) { return .Err("b must be finite and in [0, 1]") }
-    .Ok(Index.with_params(k1, b, stopwords))
+    .Ok(Index.with_stemming(k1, b, stopwords, stemming))
 }
 
 pub fn Index.k1_value(idx: Index) -> f64 { if valid_k1(idx.k1) { idx.k1 } else { 1.2 } }
 pub fn Index.b_value(idx: Index) -> f64 { if valid_b(idx.b) { idx.b } else { 0.75 } }
 pub fn Index.stopwords_enabled(idx: Index) -> bool { idx.indexed_stopwords }
+pub fn Index.stemming_enabled(idx: Index) -> bool { idx.indexed_stemming }
 
 pub fn Index.doc_count(idx: Index) -> u64 { idx.live_docs }
 pub fn Index.term_count(idx: Index) -> u64 { idx.postings.len() }
@@ -1338,7 +1640,7 @@ pub fn Index.get(idx: Index, id: str) -> Option<Document> {
 // every tenant at once, so tenant-facing code must use
 // document_frequency_scoped (likewise doc_count/term_count).
 pub fn Index.document_frequency(idx: Index, term: str) -> u64 {
-    let terms = query_terms(term, false)
+    let terms = query_terms(term, false, idx.indexed_stemming)
     if terms.is_empty() { return 0 }
     let cell = Vec.new<u64>()
     let node = idx.trie_lookup(terms[0], mut cell)
@@ -1442,10 +1744,99 @@ fn Index.scoped_df(idx: Index, key: str, term: str,
 
 pub fn Index.document_frequency_scoped(idx: Index, scope: Field, term: str) -> u64 {
     if !valid_field(scope) { return 0 }
-    let terms = query_terms(term, false)
+    let terms = query_terms(term, false, idx.indexed_stemming)
     if terms.is_empty() { return 0 }
     let cell = Vec.new<u64>()
     idx.scoped_df(scope_key_of(scope), terms[0], mut cell)
+}
+
+// Authorized slot set for one AccessContext: union of the ACL
+// membership sets of its principals, minus every slot denied
+// for any of them. Built only from the principals own scope
+// membership sets, so cost follows the authorized corpus, never
+// the whole index, and BM25 statistics (live, total_len) are
+// computed over exactly the visible documents -- an unauthorized
+// corpus cannot move authorized scores, totals, or facets.
+struct AuthGate {
+    slots: Vec<u64>
+    members: Set<u64>
+    live: u64
+    total_len: u64
+}
+
+fn Index.auth_gate(idx: Index, a: AccessContext,
+    mut cell: Vec<u64>) -> AuthGate {
+    let principals = normalized_principals(a)
+    let allowed = Set.new<u64>()
+    let denied = Set.new<u64>()
+    for principal in principals {
+        charge_units(mut cell, principal.len() / 8 + 1)
+        let allow_key = field_key(field(ACL_FIELD, principal.clone()))
+        let allow_view = idx.scope_members.get_view(allow_key)
+        if allow_view is .Some(members) {
+            for slot in members.items_view() {
+                charge_units(mut cell, 1)
+                let _ = allowed.insert(slot)
+            }
+        }
+        let deny_key = field_key(field(ACL_DENY_FIELD, principal.clone()))
+        let deny_view = idx.scope_members.get_view(deny_key)
+        if deny_view is .Some(members) {
+            for slot in members.items_view() {
+                charge_units(mut cell, 1)
+                let _ = denied.insert(slot)
+            }
+        }
+    }
+    let slots = Vec.new<u64>()
+    let members = Set.new<u64>()
+    let total_len: u64 = 0
+    for slot in allowed.items_view() {
+        charge_units(mut cell, 1)
+        if denied.contains(slot) { continue }
+        if !idx.alive[slot] { continue }
+        slots.push(slot)
+        let _ = members.insert(slot)
+        total_len = total_len + idx.doc_len[slot]
+    }
+    slots.sort_by({ x, y =>
+        if x < y { return .Less }
+        if x > y { return .Greater }
+        .Equal
+    })
+    AuthGate {
+        slots: slots.clone(),
+        members: members,
+        live: slots.len(),
+        total_len: total_len,
+    }
+}
+
+// Document frequency inside an authorized gate, walking the
+// smaller of the posting list and the gate (same rule as
+// scoped_df): unauthorized postings never set the cost beyond
+// the smaller side, and the count itself is gate-only.
+fn Index.authorized_df(idx: Index, gate: AuthGate, term: str,
+    mut cell: Vec<u64>) -> u64 {
+    let view = idx.postings.get_view(term)
+    if view is .None { return 0 }
+    let count: u64 = 0
+    if view is .Some(list) {
+        if gate.slots.len() < list.len() {
+            for slot in gate.slots {
+                charge_units(mut cell, 1)
+                if idx.doc_term_at(slot, term, mut cell) is .Some(_) {
+                    count = count + 1
+                }
+            }
+            return count
+        }
+        for posting in list {
+            charge_units(mut cell, 1)
+            if gate.members.contains(posting.doc) { count = count + 1 }
+        }
+    }
+    count
 }
 
 // Work budget for one scoped trie walk, as [spent, budget]. The
@@ -1526,12 +1917,22 @@ fn empty_vocab() -> ScopeVocab {
 
 fn Index.scope_vocab(idx: Index, key: str,
     mut cell: Vec<u64>) -> ScopeVocab {
-    charge_units(mut cell, 1)
-    let counts = Map.new<str, u64>()
+    let slots = Vec.new<u64>()
     let view = idx.scope_members.get_view(key)
     if view is .Some(members) {
-        for slot in members.items_view() {
-            if !idx.alive[slot] { continue }
+        for slot in members.items_view() { slots.push(slot) }
+    }
+    idx.members_vocab(slots, mut cell)
+}
+
+// Vocabulary snapshot over an explicit slot list (a scope or an
+// authorized gate): distinct terms with in-set df, sorted.
+fn Index.members_vocab(idx: Index, slots: Vec<u64>,
+    mut cell: Vec<u64>) -> ScopeVocab {
+    charge_units(mut cell, 1)
+    let counts = Map.new<str, u64>()
+    for slot in slots {
+        if idx.alive[slot] {
             for entry in idx.doc_terms[slot] {
                 charge_units(mut cell, 1)
                 // Increment in place; cloning the key into the
@@ -1908,13 +2309,23 @@ fn Index.trie_note_removed(mut idx: Index, term: str, df: u64,
 }
 
 fn add_tokens(mut tf: Map<str, u64>, tokens: Vec<str>, weight: u64, drop_stopwords: bool,
-    mut cell: Vec<u64>) {
+    stemming: bool, mut cell: Vec<u64>) {
     charge_units(mut cell, tokens.len())
     for t in tokens {
         if drop_stopwords && is_stopword(t) { continue }
-        let cur = tf.lookup(t) ?? 0
-        tf.insert(t.clone(), cur + weight)
+        let term = if stemming { stem(t) } else { t.clone() }
+        let cur = tf.lookup(term) ?? 0
+        tf.insert(term, cur + weight)
     }
+}
+
+// Reserved authorization fields are access control, not content:
+// their values (principal ids) are never indexed as searchable
+// text, so suggest/expansion/df can never surface a principal id
+// as a term and document length never counts ACL entries.
+fn is_acl_field_name(name: str) -> bool {
+    let folded = fold_case(name)
+    folded == ACL_FIELD || folded == ACL_DENY_FIELD
 }
 
 fn weighted_terms(idx: Index, d: Document,
@@ -1922,11 +2333,13 @@ fn weighted_terms(idx: Index, d: Document,
     let tf = Map.new<str, u64>()
     charge_units(mut cell, d.title.len() / 8 + d.body.len() / 8 + 1)
     add_tokens(mut tf, tokenize(d.title), TITLE_WEIGHT, idx.indexed_stopwords,
-        mut cell)
-    add_tokens(mut tf, tokenize(d.body), 1, idx.indexed_stopwords, mut cell)
+        idx.indexed_stemming, mut cell)
+    add_tokens(mut tf, tokenize(d.body), 1, idx.indexed_stopwords,
+        idx.indexed_stemming, mut cell)
     for f in d.fields {
+        if is_acl_field_name(f.name) { continue }
         add_tokens(mut tf, tokenize(f.value), 1, idx.indexed_stopwords,
-            mut cell)
+            idx.indexed_stemming, mut cell)
     }
     tf
 }
@@ -2313,7 +2726,7 @@ fn Index.suggest_walk(idx: Index, node: u64, cap: u64, scope: Option<str>,
 fn Index.suggest_inner(idx: Index, prefix: str, limit: u64, scope: Option<str>,
     mut cell: Vec<u64>) -> Vec<str> {
     charge_units(mut cell, prefix.len() + 1)
-    let terms = query_terms(prefix, false)
+    let terms = query_terms(prefix, false, idx.indexed_stemming)
     let cap = if limit > MAX_SUGGEST_LIMIT { MAX_SUGGEST_LIMIT } else { limit }
     if terms.is_empty() || cap == 0 { return Vec.new<str>() }
     if scope is .Some(key) {
@@ -2681,6 +3094,72 @@ fn Index.expand(idx: Index, term: str, q: Query, scope: Option<str>,
     out
 }
 
+// Expansion inside an authorized gate. Exact df comes from the
+// gate; prefix/fuzzy candidates come from a vocabulary snapshot
+// built only from authorized documents (built at most once per
+// search, shared by every query term), so an unauthorized term
+// cannot appear, cannot spend an expansion cap slot, and cannot
+// be probed through crowding. The snapshot cost follows the
+// authorized corpus term entries, never the shared vocabulary.
+fn Index.ensure_auth_vocab(idx: Index, gate: AuthGate,
+    mut vocab: ScopeVocab, mut cell: Vec<u64>) {
+    if !vocab.aborted {
+        let built = idx.members_vocab(gate.slots, mut cell)
+        vocab.terms = built.terms
+        vocab.dfs = built.dfs
+        vocab.aborted = true
+    }
+}
+
+fn Index.expand_authorized(idx: Index, term: str, q: Query,
+    gate: AuthGate, mut vocab: ScopeVocab,
+    mut cell: Vec<u64>) -> Vec<Expansion> {
+    let out = Vec.new<Expansion>()
+    if gate.live == 0 { return out }
+    if idx.postings.contains(term) {
+        let df = idx.authorized_df(gate, term, mut cell)
+        if df > 0 {
+            out.push(Expansion { term: term.clone(), weight: 1.0, df: df })
+        }
+    }
+    if q.prefix && term.len() >= 2 {
+        idx.ensure_auth_vocab(gate, mut vocab, mut cell)
+        let found = scoped_prefix_candidates(vocab, term,
+            true, MAX_EXPANSIONS, mut cell)
+        let i: u64 = 0
+        loop {
+            if i >= found.0.len() { break }
+            charge_units(mut cell, 1)
+            out.push(Expansion {
+                term: found.0[i].clone(), weight: 0.75, df: found.1[i],
+            })
+            i = i + 1
+        }
+    }
+    let fuzzy = if q.fuzzy > MAX_FUZZY { MAX_FUZZY } else { q.fuzzy }
+    if fuzzy > 0 {
+        idx.ensure_auth_vocab(gate, mut vocab, mut cell)
+        let found = scoped_fuzzy_candidates(mut vocab,
+            codepoints(term), fuzzy, mut cell)
+        let i: u64 = 0
+        loop {
+            if i >= found.0.len() { break }
+            charge_units(mut cell, out.len() + 1)
+            let already = false
+            for e in out { if e.term == found.0[i] { already = true } }
+            if !already {
+                out.push(Expansion {
+                    term: found.0[i].clone(),
+                    weight: 1.0 / (1.0 + found.1[i].to_f64()),
+                    df: found.2[i],
+                })
+            }
+            i = i + 1
+        }
+    }
+    out
+}
+
 // Filters compare case-folded (fold_case) on both sides: accents
 // and format characters must match exactly, only case may differ.
 // There is no query language to inject into — text is tokenized,
@@ -2752,7 +3231,10 @@ fn Index.check_distinct_terms(idx: Index, q: Query) -> Result<bool, str> {
     // Callers run validate_query first, so text is already bounded.
     let distinct = Map.new<str, u64>()
     for t in tokenize(q.text) {
-        if !(idx.indexed_stopwords && is_stopword(t)) { distinct.insert(t.clone(), 1) }
+        if !(idx.indexed_stopwords && is_stopword(t)) {
+            let term = if idx.indexed_stemming { stem(t) } else { t.clone() }
+            distinct.insert(term, 1)
+        }
     }
     if distinct.len() > MAX_QUERY_TERMS { return .Err("query has too many terms") }
     .Ok(true)
@@ -2786,7 +3268,7 @@ pub fn Index.search_scoped(idx: Index, scope: Field, q: Query) -> SearchResult {
         return SearchResult { hits: Vec.new<Hit>(), total: 0, facets: Vec.new<Facet>() }
     }
     let cell = Vec.new<u64>()
-    idx.search_inner(q, .Some(scope.clone()), mut cell)
+    idx.search_inner(q, .Some(scope.clone()), .None, mut cell)
 }
 
 fn Index.search_scoped_counted(idx: Index, scope: Field,
@@ -2796,7 +3278,7 @@ fn Index.search_scoped_counted(idx: Index, scope: Field,
             facets: Vec.new<Facet>() }, 0)
     }
     let cell: Vec<u64> = [0]
-    let out = idx.search_inner(q, .Some(scope.clone()), mut cell)
+    let out = idx.search_inner(q, .Some(scope.clone()), .None, mut cell)
     (out, cell[0])
 }
 
@@ -2815,6 +3297,111 @@ pub fn Index.search_scoped_checked(idx: Index, scope: Field, q: Query) -> Result
     .Ok(idx.search_scoped(scope, q))
 }
 
+// Authorized search: per-document ACL enforcement. Only documents
+// whose ACL_FIELD values name one of the context principals and
+// whose ACL_DENY_FIELD values name none of them can appear in
+// hits, total, facets, expansion, or BM25 statistics -- exactly
+// as in an index containing only the visible documents, so an
+// unauthorized corpus cannot move scores or be probed through
+// them. Documents without an ACL field are invisible here.
+// Query filters or facets on ACL fields fail closed (co-
+// membership oracle), ACL values are never indexed terms, and
+// an empty/invalid/oversized principal set returns nothing.
+// Plain search/search_scoped remain the caller-trusted forms:
+// never serve their output to a principal without this gate or
+// an equivalent scope.
+pub fn Index.search_authorized(idx: Index, context: AccessContext,
+    q: Query) -> SearchResult {
+    if !access_problem(context).is_empty() {
+        return SearchResult { hits: Vec.new<Hit>(), total: 0, facets: Vec.new<Facet>() }
+    }
+    let cell = Vec.new<u64>()
+    idx.search_inner(q, .None, .Some(context.clone()), mut cell)
+}
+
+pub fn Index.search_authorized_checked(idx: Index,
+    context: AccessContext, q: Query) -> Result<SearchResult, str> {
+    let problem = access_problem(context)
+    if !problem.is_empty() { return .Err(problem) }
+    let checked = validate_query(q)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    for f in q.filters {
+        if is_acl_field_name(f.name) {
+            return .Err("query filter on authorization field is not allowed")
+        }
+    }
+    let terms_checked = idx.check_distinct_terms(q)
+    if terms_checked is .Err(msg) { return .Err(msg.clone()) }
+    .Ok(idx.search_authorized(context, q))
+}
+
+// Authorized suggestions: vocabulary of visible documents only,
+// ranked by visible df. An invalid context suggests nothing.
+pub fn Index.suggest_authorized(idx: Index, context: AccessContext,
+    prefix: str, limit: u64) -> Vec<str> {
+    if !access_problem(context).is_empty() { return Vec.new<str>() }
+    let cell = Vec.new<u64>()
+    charge_units(mut cell, prefix.len() + 1)
+    let terms = query_terms(prefix, false, idx.indexed_stemming)
+    let cap = if limit > MAX_SUGGEST_LIMIT { MAX_SUGGEST_LIMIT } else { limit }
+    if terms.is_empty() || cap == 0 { return Vec.new<str>() }
+    let gate = idx.auth_gate(context, mut cell)
+    if gate.live == 0 { return Vec.new<str>() }
+    let vocab = idx.members_vocab(gate.slots, mut cell)
+    scoped_prefix_candidates(vocab, terms[0], false, cap, mut cell).0
+}
+
+// Visible-document statistics for authorized callers. Global
+// doc_count/term_count/avg_doc_len/document_frequency answer for
+// every document at once and must never be exposed to a
+// principal; these gate-only forms are the safe equivalents.
+pub fn Index.doc_count_authorized(idx: Index,
+    context: AccessContext) -> u64 {
+    let cell = Vec.new<u64>()
+    idx.auth_gate(context, mut cell).live
+}
+
+pub fn Index.avg_doc_len_authorized(idx: Index,
+    context: AccessContext) -> f64 {
+    let cell = Vec.new<u64>()
+    let gate = idx.auth_gate(context, mut cell)
+    if gate.live == 0 { return 0.0 }
+    gate.total_len.to_f64() / gate.live.to_f64()
+}
+
+pub fn Index.document_frequency_authorized(idx: Index,
+    context: AccessContext, term: str) -> u64 {
+    let terms = query_terms(term, false, idx.indexed_stemming)
+    if terms.is_empty() { return 0 }
+    let cell = Vec.new<u64>()
+    let gate = idx.auth_gate(context, mut cell)
+    idx.authorized_df(gate, terms[0], mut cell)
+}
+
+// Fetch one document under authorization. A denied document and
+// a missing document both return .None, so existence of an
+// unauthorized id cannot be probed through this form.
+pub fn Index.get_authorized(idx: Index, context: AccessContext,
+    id: str) -> Option<Document> {
+    let principals = normalized_principals(context)
+    if principals.is_empty() { return .None }
+    let at = idx.ids.lookup(id)
+    if at is .Some(slot) {
+        if !idx.alive[slot] { return .None }
+        let allowed = false
+        for f in idx.folded_fields[slot] {
+            if f.name == ACL_DENY_FIELD && principals.contains(f.value) {
+                return .None
+            }
+            if f.name == ACL_FIELD && principals.contains(f.value) {
+                allowed = true
+            }
+        }
+        if allowed { return .Some(idx.docs[slot].clone()) }
+    }
+    .None
+}
+
 // Infallible search with deterministic clamping: query bytes/terms,
 // facet fields, limit, and fuzzy are capped at the MAX_* constants
 // (only the first MAX_FACET_FIELDS facet fields are examined,
@@ -2828,12 +3415,12 @@ pub fn Index.search_scoped_checked(idx: Index, scope: Field, q: Query) -> Result
 // filters — use search_scoped for multi-tenant data.
 pub fn Index.search(idx: Index, q: Query) -> SearchResult {
     let cell = Vec.new<u64>()
-    idx.search_inner(q, .None, mut cell)
+    idx.search_inner(q, .None, .None, mut cell)
 }
 
 fn Index.search_counted(idx: Index, q: Query) -> (SearchResult, u64) {
     let cell: Vec<u64> = [0]
-    let out = idx.search_inner(q, .None, mut cell)
+    let out = idx.search_inner(q, .None, .None, mut cell)
     (out, cell[0])
 }
 
@@ -2871,7 +3458,7 @@ fn note_candidate(mut cand_slots: Vec<u64>, mut scores: Vec<f64>,
 }
 
 fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
-    mut cell: Vec<u64>) -> SearchResult {
+    auth: Option<AccessContext>, mut cell: Vec<u64>) -> SearchResult {
     charge_units(mut cell, q.text.len() / 8 + q.filters.len() + 1)
     let empty = SearchResult { hits: Vec.new<Hit>(), total: 0, facets: Vec.new<Facet>() }
     // Over-cap filters fail closed, scoped or not: clamping to the
@@ -2879,10 +3466,19 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
     // (and would skip the scope-conflict check below for a
     // conflicting filter placed past the cap).
     if q.filters.len() > MAX_FILTERS { return empty }
+    // Scope and authorization are alternative gates; both at once
+    // is a caller bug and fails closed rather than picking one.
+    if scope is .Some(_) && auth is .Some(_) { return empty }
     let filters = Vec.new<Field>()
     if scope is .Some(scope_field) { filters.push(scope_field.clone()) }
     for f in q.filters {
         if !valid_field(f) { return empty }
+        if auth is .Some(_) && is_acl_field_name(f.name) {
+            // Filtering on ACL fields would be a co-membership
+            // oracle (which principals share this document):
+            // fail closed, like faceting on them below.
+            return empty
+        }
         if scope is .Some(scope_field) {
             // A filter on the scope field naming another value is
             // a co-membership oracle for multi-valued documents
@@ -2898,7 +3494,7 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
     }
     let folded = folded_filters(filters, mut cell)
     let limit = if q.limit > MAX_LIMIT { MAX_LIMIT } else { q.limit }
-    let terms = query_terms(q.text, idx.indexed_stopwords)
+    let terms = query_terms(q.text, idx.indexed_stopwords, idx.indexed_stemming)
     // Scoped statistics: N and average length inside the scope
     // only (df arrives per expansion, also scoped). Global
     // statistics would let one tenant's corpus move — and be
@@ -2906,6 +3502,20 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
     let scope_key: Option<str> = .None
     let live = idx.live_docs
     let avg_len = idx.avg_doc_len()
+    let has_auth = false
+    let gate = AuthGate {
+        slots: Vec.new<u64>(), members: Set.new<u64>(),
+        live: 0, total_len: 0,
+    }
+    if auth is .Some(context) {
+        // Authorized statistics over visible documents only, and
+        // an invalid context authorizes nothing (empty gate).
+        has_auth = true
+        gate = idx.auth_gate(context, mut cell)
+        if gate.live == 0 { return empty }
+        live = gate.live
+        avg_len = gate.total_len.to_f64() / gate.live.to_f64()
+    }
     if scope is .Some(scope_field) {
         let key = scope_key_of(scope_field)
         scope_key = .Some(key.clone())
@@ -2930,7 +3540,13 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
         // Scoped, candidates come from the scope membership set, so
         // browsing cost follows the tenant, not the whole index;
         // unscoped, from the id map, not by scanning tombstones.
-        if scope_key is .Some(key) {
+        if has_auth {
+            for slot in gate.slots {
+                charge_units(mut cell, 1)
+                cand_slots.push(slot)
+                scores.push(0.0)
+            }
+        } else if scope_key is .Some(key) {
             let view = idx.scope_members.get_view(key)
             if view is .Some(members) {
                 for slot in members.items_view() {
@@ -2969,7 +3585,12 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
         let vocab = empty_vocab()
         for term in terms {
             charge_units(mut cell, 1)
-            for expansion in idx.expand(term, q, scope_key, mut vocab, mut cell) {
+            let expansions = if has_auth {
+                idx.expand_authorized(term, q, gate, mut vocab, mut cell)
+            } else {
+                idx.expand(term, q, scope_key, mut vocab, mut cell)
+            }
+            for expansion in expansions {
                 charge_units(mut cell, 1)
                 let known = best_weight.lookup(expansion.term)
                 if known is .Some(weight) {
@@ -3018,6 +3639,22 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
                 // per document in expansion order, so scores are
                 // bit-identical to the posting walk.
                 let walked_members = false
+                if has_auth && gate.slots.len() < list.len() {
+                    walked_members = true
+                    for slot in gate.slots {
+                        charge_units(mut cell, 1)
+                        if !idx.alive[slot] { continue }
+                        let at = idx.doc_term_at(slot, expansion_term, mut cell)
+                        if at is .Some(posting_at) {
+                            let part = weight * idf * bm25_tf(k1, b,
+                                list[posting_at].tf, idx.doc_len[slot],
+                                avg_len)
+                            note_candidate(mut cand_slots, mut scores,
+                                mut cand_index, mut hit_mask, q.require_all,
+                                slot, part, credited_mask)
+                        }
+                    }
+                }
                 if scope_key is .Some(key) {
                     let members_view = idx.scope_members.get_view(key)
                     if members_view is .Some(members) {
@@ -3042,6 +3679,9 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
                 if !walked_members {
                     for posting in list {
                         charge_units(mut cell, 1)
+                        if has_auth && !gate.members.contains(posting.doc) {
+                            continue
+                        }
                         if scope_key is .Some(key) {
                             if !idx.in_scope(key, posting.doc) { continue }
                         }
@@ -3067,7 +3707,7 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
             }
             c = c + 1
         }
-        return idx.finish_search(q, scope, cand_slots, scores, mut order,
+        return idx.finish_search(q, scope, has_auth, cand_slots, scores, mut order,
             distinct_expansions, limit, mut cell)
     }
     charge_units(mut cell, cand_slots.len())
@@ -3080,7 +3720,7 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
         }
         c = c + 1
     }
-    idx.finish_search(q, scope, cand_slots, scores, mut order, distinct_expansions, limit, mut cell)
+    idx.finish_search(q, scope, has_auth, cand_slots, scores, mut order, distinct_expansions, limit, mut cell)
 }
 
 // Order candidates (score descending, id ascending — equal scores
@@ -3089,6 +3729,7 @@ fn Index.search_inner(idx: Index, q: Query, scope: Option<Field>,
 // returned hit from the distinct expansions in first-seen order,
 // which is exactly the order scoring would have appended them.
 fn Index.finish_search(idx: Index, q: Query, scope: Option<Field>,
+    has_auth: bool,
     cand_slots: Vec<u64>, scores: Vec<f64>, mut order: Vec<u64>,
     distinct_expansions: Vec<str>, limit: u64,
     mut cell: Vec<u64>) -> SearchResult {
@@ -3102,7 +3743,7 @@ fn Index.finish_search(idx: Index, q: Query, scope: Option<Field>,
     })
     let order_slots = Vec.new<u64>()
     for cand in order { order_slots.push(cand_slots[cand]) }
-    let facets = build_facets(idx, order_slots, q.facet_fields, scope, mut cell)
+    let facets = build_facets(idx, order_slots, q.facet_fields, scope, has_auth, mut cell)
     let hits = Vec.new<Hit>()
     let pos = q.offset
     loop {
@@ -3138,7 +3779,7 @@ fn Index.finish_search(idx: Index, q: Query, scope: Option<Field>,
 // and value ascending), so a high-cardinality field cannot drive
 // unbounded output however the query was built.
 fn build_facets(idx: Index, order: Vec<u64>, facet_fields: Vec<str>,
-    scope: Option<Field>, mut cell: Vec<u64>) -> Vec<Facet> {
+    scope: Option<Field>, has_auth: bool, mut cell: Vec<u64>) -> Vec<Facet> {
     let facets = Vec.new<Facet>()
     let positions = Map.new<str, u64>()
     let seen_fields = Vec.new<str>()
@@ -3153,6 +3794,7 @@ fn build_facets(idx: Index, order: Vec<u64>, facet_fields: Vec<str>,
             continue
         }
         let folded_name = fold_case(name)
+        if has_auth && is_acl_field_name(name) { continue }
         if scope is .Some(scope_field) {
             if folded_name == fold_case(scope_field.name) { continue }
         }
@@ -3222,7 +3864,19 @@ pub fn Index.search_text(idx: Index, text: str, limit: u64) -> Vec<Hit> {
 // adding the same documents to an index would leave it — the scan
 // never returns hits the index could not contain.
 pub fn naive_search(docs: Vec<Document>, text: str, limit: u64) -> Vec<Hit> {
-    let terms = query_terms(text, true)
+    naive_search_inner(docs, text, limit, false)
+}
+
+// Stemming baseline: identical scan with stem() on both sides,
+// matching an Index.with_stemming index hit for hit.
+pub fn naive_search_stemmed(docs: Vec<Document>, text: str,
+    limit: u64) -> Vec<Hit> {
+    naive_search_inner(docs, text, limit, true)
+}
+
+fn naive_search_inner(docs: Vec<Document>, text: str, limit: u64,
+    stemming: bool) -> Vec<Hit> {
+    let terms = query_terms(text, true, stemming)
     let cap_limit = if limit > MAX_LIMIT { MAX_LIMIT } else { limit }
     let scanned = if docs.len() > MAX_DOCS { MAX_DOCS } else { docs.len() }
     let last_at = Map.new<str, u64>()
@@ -3256,10 +3910,11 @@ pub fn naive_search(docs: Vec<Document>, text: str, limit: u64) -> Vec<Hit> {
         let counts = Vec.new<u64>()
         for _term in terms { counts.push(0) }
         let length: u64 = 0
-        length = length + naive_count(mut counts, terms, tokenize(d.title), TITLE_WEIGHT)
-        length = length + naive_count(mut counts, terms, tokenize(d.body), 1)
+        length = length + naive_count(mut counts, terms, tokenize(d.title), TITLE_WEIGHT, stemming)
+        length = length + naive_count(mut counts, terms, tokenize(d.body), 1, stemming)
         for f in d.fields {
-            length = length + naive_count(mut counts, terms, tokenize(f.value), 1)
+            if is_acl_field_name(f.name) { continue }
+            length = length + naive_count(mut counts, terms, tokenize(f.value), 1, stemming)
         }
         let t: u64 = 0
         loop {
@@ -3305,15 +3960,17 @@ pub fn naive_search(docs: Vec<Document>, text: str, limit: u64) -> Vec<Hit> {
     if hits.len() > cap_limit { hits.slice(0, cap_limit) } else { hits }
 }
 
-fn naive_count(mut counts: Vec<u64>, terms: Vec<str>, tokens: Vec<str>, weight: u64) -> u64 {
+fn naive_count(mut counts: Vec<u64>, terms: Vec<str>, tokens: Vec<str>, weight: u64,
+    stemming: bool) -> u64 {
     let length: u64 = 0
     for token in tokens {
         if is_stopword(token) { continue }
         length = length + weight
+        let term = if stemming { stem(token) } else { token.clone() }
         let t: u64 = 0
         loop {
             if t >= terms.len() { break }
-            if token == terms[t] { counts[t] = counts[t] + weight }
+            if term == terms[t] { counts[t] = counts[t] + weight }
             t = t + 1
         }
     }
@@ -3322,8 +3979,13 @@ fn naive_count(mut counts: Vec<u64>, terms: Vec<str>, tokens: Vec<str>, weight: 
 
 // ---------- JSON persistence ----------
 //
-// Format v2 adds a BLAKE3 checksum (hex) over the canonical JSON of
-// the payload without the checksum field. It detects corruption and
+// Format v3 (current) adds the stemming flag to the v2 shape;
+// v2 added a BLAKE3 checksum (hex) over the canonical JSON of
+// the payload without the checksum field. The default load
+// accepts checksummed v3 and v2 (v2 implies stemming off);
+// stripping the stemming field and renumbering to v2 changes
+// the checksum input, so a stemming index cannot be silently
+// downgraded to an unstemmed one. It detects corruption and
 // casual tampering; it is not a signature — anyone who can rewrite
 // the file can recompute it, so untrusted files still need an
 // external signature. The file contains every document in full:
@@ -3357,6 +4019,27 @@ struct PersistedV2 {
     checksum: str
 }
 
+@derive(std.Json)
+struct PersistedV3 {
+    version: u64
+    k1: f64
+    b: f64
+    stopwords: bool
+    stemming: bool
+    documents: Vec<Document>
+}
+
+@derive(std.Json)
+struct PersistedV3Checked {
+    version: u64
+    k1: f64
+    b: f64
+    stopwords: bool
+    stemming: bool
+    documents: Vec<Document>
+    checksum: str
+}
+
 // Strict JSON shape check for persisted forms. The std decoder
 // ignores unknown fields, and the v2 checksum is computed over
 // the canonical re-encoding, so without this an added field at
@@ -3369,13 +4052,19 @@ struct PersistedV2 {
 // text quoting JSON, say) are skipped with escape handling,
 // never mistaken for keys. Contexts: 0 index payload object,
 // 1 document object, 2 field object, 3 signed envelope object,
-// 4 array of documents, 5 array of fields, 6 scalar. The fixed
+// 4 array of documents, 5 array of fields, 6 scalar,
+// 7 disk manifest, 8 segment ref, 9 disk segment, 10 segment
+// op, 11 array of segment refs, 12 array of segment ops. The fixed
 // schema bounds recursion depth, and a deeply nested value under
 // a scalar key is refused at its first bracket.
 fn json_allowed_keys(ctx: u64) -> Vec<str> {
-    if ctx == 0 { return ["version", "k1", "b", "stopwords", "documents", "checksum"] }
+    if ctx == 0 { return ["version", "k1", "b", "stopwords", "stemming", "documents", "checksum"] }
     if ctx == 1 { return ["id", "title", "body", "fields"] }
     if ctx == 2 { return ["name", "value"] }
+    if ctx == 7 { return ["version", "generation", "k1", "b", "stopwords", "stemming", "base", "segments", "checksum"] }
+    if ctx == 8 { return ["file", "seq", "ops", "bytes", "checksum"] }
+    if ctx == 9 { return ["version", "seq", "base", "ops", "checksum"] }
+    if ctx == 10 { return ["op", "document"] }
     ["version", "alg", "payload", "signature"]
 }
 
@@ -3431,9 +4120,12 @@ fn json_scan_value(text: str, i: u64, ctx: u64) -> (bool, u64) {
         if end == at { return (false, at) }
         return (true, end)
     }
-    if ctx == 4 || ctx == 5 {
+    if ctx == 4 || ctx == 5 || ctx == 11 || ctx == 12 {
         if byte != 91 { return (false, at) }
-        let elem_ctx = if ctx == 4 { 1 } else { 2 }
+        let elem_ctx: u64 = 2
+        if ctx == 4 { elem_ctx = 1 }
+        if ctx == 11 { elem_ctx = 8 }
+        if ctx == 12 { elem_ctx = 10 }
         at = json_skip_ws(text, at + 1)
         if at < text.len() && text.byte(at) == 93 { return (true, at + 1) }
         loop {
@@ -3467,6 +4159,9 @@ fn json_scan_value(text: str, i: u64, ctx: u64) -> (bool, u64) {
         let child_ctx: u64 = 6
         if ctx == 0 && key == "documents" { child_ctx = 4 }
         if ctx == 1 && key == "fields" { child_ctx = 5 }
+        if ctx == 7 && key == "segments" { child_ctx = 11 }
+        if ctx == 9 && key == "ops" { child_ctx = 12 }
+        if ctx == 10 && key == "document" { child_ctx = 1 }
         let scanned = json_scan_value(text, at + 1, child_ctx)
         if !scanned.0 { return (false, scanned.1) }
         at = json_skip_ws(text, scanned.1)
@@ -3487,6 +4182,10 @@ fn payload_checksum(payload: Persisted) -> str {
     std.enc.hex_str(std.hash.blake3(std.bytes.of_str(std.json.encode(payload))))
 }
 
+fn payload_checksum_v3(payload: PersistedV3) -> str {
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(std.json.encode(payload))))
+}
+
 pub fn Index.to_json(idx: Index) -> str {
     // Live documents only; tombstone slots never serialize.
     let documents = Vec.new<Document>()
@@ -3496,24 +4195,26 @@ pub fn Index.to_json(idx: Index) -> str {
         if idx.alive[i] { documents.push(idx.docs[i].clone()) }
         i = i + 1
     }
-    let payload = Persisted {
+    let payload = PersistedV3 {
         version: FORMAT_VERSION,
         k1: idx.k1_value(),
         b: idx.b_value(),
         stopwords: idx.indexed_stopwords,
+        stemming: idx.indexed_stemming,
         documents: documents,
     }
-    std.json.encode(PersistedV2 {
+    std.json.encode(PersistedV3Checked {
         version: payload.version,
         k1: payload.k1,
         b: payload.b,
         stopwords: payload.stopwords,
+        stemming: payload.stemming,
         documents: payload.documents.clone(),
-        checksum: payload_checksum(payload),
+        checksum: payload_checksum_v3(payload),
     })
 }
 
-fn index_from_payload(data: Persisted) -> Result<Index, str> {
+fn index_from_payload(data: Persisted, stemming: bool) -> Result<Index, str> {
     if !valid_k1(data.k1) || !valid_b(data.b) {
         return .Err("ranking parameters are out of range")
     }
@@ -3537,7 +4238,7 @@ fn index_from_payload(data: Persisted) -> Result<Index, str> {
             return .Err("index documents are too large in aggregate")
         }
     }
-    let idx = Index.with_params(data.k1, data.b, data.stopwords)
+    let idx = Index.with_stemming(data.k1, data.b, data.stopwords, stemming)
     for d in data.documents {
         let added = idx.add(d)
         if added is .Err(msg) { return .Err(msg.clone()) }
@@ -3545,8 +4246,9 @@ fn index_from_payload(data: Persisted) -> Result<Index, str> {
     .Ok(idx)
 }
 
-// Default load: only the current format version with a valid
-// checksum and no unknown fields at any level. Legacy v1 files (no
+// Default load: only a checksummed format version (v3 current,
+// v2 with stemming off) with a valid checksum and no unknown
+// fields at any level. Legacy v1 files (no
 // checksum) are rejected here, so a downgrade that strips the
 // checksum and renumbers the version cannot slip a rewritten index
 // past a caller who never opted into the old format. The checksum
@@ -3559,7 +4261,7 @@ pub fn Index.from_json(text: str) -> Result<Index, str> {
 // Explicit legacy opt-in for migrating pre-checksum files: also
 // accepts format v1 (no checksum), under the same shape,
 // parameter, and document validation. Current-format files load
-// here too, so a migration path can read either and re-save as v2.
+// here too, so a migration path can read either and re-save as v3.
 // Never use this on files from an untrusted source.
 pub fn Index.from_json_legacy(text: str) -> Result<Index, str> {
     Index.from_json_inner(text, true)
@@ -3576,9 +4278,34 @@ fn Index.from_json_inner(text: str, allow_legacy: bool) -> Result<Index, str> {
     if !json_shape_ok(text, 0) {
         return .Err("index json has unknown or duplicate fields")
     }
+    let parsed_v3 = try std.json.decode<PersistedV3Checked>(text)
+    if parsed_v3 is .Ok(data) {
+        if data.version != FORMAT_VERSION {
+            return .Err("unsupported index format version: ${data.version}")
+        }
+        let payload = PersistedV3 {
+            version: data.version,
+            k1: data.k1,
+            b: data.b,
+            stopwords: data.stopwords,
+            stemming: data.stemming,
+            documents: data.documents.clone(),
+        }
+        if data.checksum != payload_checksum_v3(payload) {
+            return .Err("index checksum mismatch")
+        }
+        let plain = Persisted {
+            version: data.version,
+            k1: data.k1,
+            b: data.b,
+            stopwords: data.stopwords,
+            documents: data.documents.clone(),
+        }
+        return index_from_payload(plain, data.stemming)
+    }
     let parsed_v2 = try std.json.decode<PersistedV2>(text)
     if parsed_v2 is .Ok(data) {
-        if data.version != FORMAT_VERSION {
+        if data.version != 2 {
             return .Err("unsupported index format version: ${data.version}")
         }
         let payload = Persisted {
@@ -3591,7 +4318,7 @@ fn Index.from_json_inner(text: str, allow_legacy: bool) -> Result<Index, str> {
         if data.checksum != payload_checksum(payload) {
             return .Err("index checksum mismatch")
         }
-        return index_from_payload(payload)
+        return index_from_payload(payload, false)
     }
     if !allow_legacy {
         return .Err("index json is malformed or legacy format is not accepted")
@@ -3607,7 +4334,7 @@ fn Index.from_json_inner(text: str, allow_legacy: bool) -> Result<Index, str> {
     if data.version != 1 {
         return .Err("unsupported index format version: ${data.version}")
     }
-    index_from_payload(data)
+    index_from_payload(data, false)
 }
 
 // Atomic save: write_atomic replaces the destination only with the
@@ -3640,7 +4367,7 @@ pub fn Index.load_strict(path: str) -> Result<Index, str> needs { std.sys.Fs } f
 
 // ---------- signed persistence (opt-in) ----------
 //
-// The v2 checksum detects corruption, not a determined rewrite:
+// The payload checksum detects corruption, not a determined rewrite:
 // anyone who can edit the file can recompute it. Callers whose
 // index file crosses a trust boundary opt in here instead. The
 // envelope carries the exact to_json() payload as a string plus
@@ -3752,4 +4479,689 @@ pub fn Index.save_signed(idx: Index, path: str, key: Vec<u8>) -> Result<bool, st
 pub fn Index.load_signed(path: str, key: Vec<u8>) -> Result<Index, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SIGNED_INDEX_JSON_BYTES)?
     Index.from_json_signed(bytes.to_str()?, key)
+}
+
+
+// ---------- segmented on-disk store ----------
+//
+// DiskStore is the durable, incremental form of the index: a
+// directory holding a MANIFEST plus immutable segment files
+// (seg-<seq>.json). Each commit appends exactly one new segment
+// carrying only the operations since the last commit (add /
+// remove / clear, in order) and then atomically replaces the
+// manifest; the manifest replacement is the commit point, so a
+// crash before it leaves an unreferenced orphan segment that
+// open ignores and the next commit overwrites, and a crash
+// after it has the whole commit. compact() rewrites the live
+// documents as one snapshot segment and drops the old segments
+// from the manifest (best-effort file removal after the commit
+// point; leftovers are orphans). Search runs on the replayed
+// in-memory index; what is on disk is the durable log of
+// documents, replayed and verified at open.
+//
+// Fail closed at every step: manifest and each segment carry a
+// format version and a BLAKE3 checksum over their canonical
+// payload; segments chain to the previous segment checksum
+// (the first to the manifest base), manifest entries must name
+// exactly seg-<seq>.json with strictly increasing seq, bounded
+// ops/bytes, and a lowercase-hex checksum; unknown or duplicate
+// JSON fields at any level are rejected by the same shape
+// checker as JSON persistence; a missing, truncated, reordered,
+// or rewritten segment, a version the reader does not know, an
+// op that does not replay (remove of an absent id, invalid
+// document), or a directory that is not a store is an error,
+// never a partial index. Commit and compact re-read the
+// manifest under a directory lock and refuse when the store
+// moved since open (optimistic concurrency: no lost update).
+// Checksums detect corruption and casual tampering, not a
+// determined rewrite with recomputed checksums -- the same
+// caveat as to_json; use signed persistence or an external
+// signature across a trust boundary. Segment and manifest
+// files contain every document in full: sensitive data.
+
+@derive(std.Json)
+struct SegmentOp {
+    op: str
+    document: Document
+}
+
+@derive(std.Json)
+struct SegmentPayload {
+    version: u64
+    seq: u64
+    base: str
+    ops: Vec<SegmentOp>
+}
+
+@derive(std.Json)
+struct SegmentChecked {
+    version: u64
+    seq: u64
+    base: str
+    ops: Vec<SegmentOp>
+    checksum: str
+}
+
+@derive(std.Json)
+struct SegmentRef {
+    file: str
+    seq: u64
+    ops: u64
+    bytes: u64
+    checksum: str
+}
+
+@derive(std.Json)
+struct ManifestPayload {
+    version: u64
+    generation: u64
+    k1: f64
+    b: f64
+    stopwords: bool
+    stemming: bool
+    base: str
+    segments: Vec<SegmentRef>
+}
+
+@derive(std.Json)
+struct ManifestChecked {
+    version: u64
+    generation: u64
+    k1: f64
+    b: f64
+    stopwords: bool
+    stemming: bool
+    base: str
+    segments: Vec<SegmentRef>
+    checksum: str
+}
+
+pub struct DiskStore {
+    priv dir: str
+    priv generation: u64
+    priv next_seq: u64
+    priv head: str
+    priv base: str
+    priv segments: Vec<SegmentRef>
+    priv index: Index
+    priv pending: Vec<SegmentOp>
+}
+
+fn disk_dir_problem(dir: str) -> str {
+    if dir.is_empty() { return "disk store directory is empty" }
+    if dir.len() > 4096 { return "disk store directory is too long" }
+    if has_control(dir, false) || has_replacement(dir) {
+        return "disk store directory contains control characters"
+    }
+    ""
+}
+
+fn disk_normalize_dir(dir: str) -> str {
+    let out = dir.clone()
+    loop {
+        if out.len() <= 1 { break }
+        if !out.ends_with("/") { break }
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+fn disk_join(dir: str, name: str) -> str {
+    if dir == "/" { return "/${name}" }
+    "${dir}/${name}"
+}
+
+fn segment_file(seq: u64) -> str { "seg-${seq}.json" }
+
+// A store file must be a regular file, never a symlink or
+// directory: following a planted link would read or overwrite
+// outside the store directory. Absent is reported separately
+// by the caller where absence is meaningful.
+fn disk_is_regular(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.lstat(path)? } catch {
+        _ => return false
+    }
+    match stat.kind {
+        .File => true,
+        _ => false,
+    }
+}
+
+fn disk_absent_or_regular(path: str) -> bool needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        _ => return false
+    }
+    if !exists { return true }
+    disk_is_regular(path)
+}
+
+fn manifest_checksum(payload: ManifestPayload) -> str {
+    std.enc.hex_str(std.hash.blake3(
+        std.bytes.of_str(std.json.encode(payload))))
+}
+
+fn segment_checksum(payload: SegmentPayload) -> str {
+    std.enc.hex_str(std.hash.blake3(
+        std.bytes.of_str(std.json.encode(payload))))
+}
+
+fn manifest_text(payload: ManifestPayload) -> str {
+    std.json.encode(ManifestChecked {
+        version: payload.version,
+        generation: payload.generation,
+        k1: payload.k1,
+        b: payload.b,
+        stopwords: payload.stopwords,
+        stemming: payload.stemming,
+        base: payload.base.clone(),
+        segments: payload.segments.clone(),
+        checksum: manifest_checksum(payload),
+    })
+}
+
+fn segment_text(payload: SegmentPayload) -> str {
+    std.json.encode(SegmentChecked {
+        version: payload.version,
+        seq: payload.seq,
+        base: payload.base.clone(),
+        ops: payload.ops.clone(),
+        checksum: segment_checksum(payload),
+    })
+}
+
+fn disk_genesis(k1: f64, b: f64, stopwords: bool, stemming: bool) -> str {
+    manifest_checksum(ManifestPayload {
+        version: DISK_FORMAT_VERSION,
+        generation: 0,
+        k1: k1,
+        b: b,
+        stopwords: stopwords,
+        stemming: stemming,
+        base: "",
+        segments: Vec.new<SegmentRef>(),
+    })
+}
+
+// Read and verify the manifest. Every structural rule is
+// checked here so replay only follows a manifest that is
+// already known-good in shape, version, checksum, and bounds.
+fn read_manifest(dir: str) -> Result<ManifestPayload, str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = disk_join(dir, "MANIFEST")
+    if !disk_is_regular(path) {
+        return .Err("disk store manifest is missing or not a regular file")
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_MANIFEST_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("disk store manifest is missing or unreadable")
+    }
+    let text = try { bytes.to_str()? } catch {
+        std.Malformed { .. } => return .Err("disk store manifest is not utf-8")
+    }
+    if !json_shape_ok(text, 7) {
+        return .Err("disk store manifest has unknown or duplicate fields")
+    }
+    let parsed = try std.json.decode<ManifestChecked>(text)
+    if parsed is .Err(_) { return .Err("disk store manifest is malformed") }
+    let data = match parsed {
+        .Ok(v) => v,
+        .Err(_) => ManifestChecked {
+            version: 0, generation: 0, k1: 1.2, b: 0.75,
+            stopwords: true, stemming: false, base: "",
+            segments: Vec.new<SegmentRef>(), checksum: "",
+        },
+    }
+    if data.version != DISK_FORMAT_VERSION {
+        return .Err("unsupported disk store format version: ${data.version}")
+    }
+    if !valid_k1(data.k1) || !valid_b(data.b) {
+        return .Err("disk store ranking parameters are out of range")
+    }
+    if !is_lower_hex(data.base, 64) {
+        return .Err("disk store manifest base is malformed")
+    }
+    if data.segments.len() > MAX_SEGMENTS {
+        return .Err("disk store has too many segments")
+    }
+    if data.generation > 1000000000 {
+        return .Err("disk store generation is out of range")
+    }
+    let payload = ManifestPayload {
+        version: data.version,
+        generation: data.generation,
+        k1: data.k1,
+        b: data.b,
+        stopwords: data.stopwords,
+        stemming: data.stemming,
+        base: data.base.clone(),
+        segments: data.segments.clone(),
+    }
+    if data.checksum != manifest_checksum(payload) {
+        return .Err("disk store manifest checksum mismatch")
+    }
+    let prev_seq: u64 = 0
+    let first = true
+    for ref in data.segments {
+        if ref.seq == 0 || ref.seq > 1000000000 {
+            return .Err("disk store segment sequence is out of range")
+        }
+        if ref.file != segment_file(ref.seq) {
+            return .Err("disk store segment name does not match its sequence")
+        }
+        if !first && ref.seq <= prev_seq {
+            return .Err("disk store segment sequence is not increasing")
+        }
+        if ref.ops > MAX_SEGMENT_OPS {
+            return .Err("disk store segment has too many operations")
+        }
+        if ref.bytes > MAX_INDEX_JSON_BYTES {
+            return .Err("disk store segment is too large")
+        }
+        if !is_lower_hex(ref.checksum, 64) {
+            return .Err("disk store segment checksum is malformed")
+        }
+        prev_seq = ref.seq
+        first = false
+    }
+    .Ok(payload)
+}
+
+// Replay one verified segment into the index. Any op that does
+// not apply cleanly is corruption, not a skippable entry.
+fn replay_segment(mut idx: Index, payload: SegmentPayload) -> Result<bool, str> {
+    for entry in payload.ops {
+        if entry.op == "add" {
+            let added = idx.add(entry.document)
+            if added is .Err(msg) { return .Err(msg.clone()) }
+        } else if entry.op == "remove" {
+            if !entry.document.title.is_empty()
+                || !entry.document.body.is_empty()
+                || !entry.document.fields.is_empty() {
+                return .Err("disk store remove operation carries a document")
+            }
+            if !idx.remove(entry.document.id) {
+                return .Err("disk store remove of absent document: ${entry.document.id}")
+            }
+        } else if entry.op == "clear" {
+            if !entry.document.id.is_empty()
+                || !entry.document.title.is_empty()
+                || !entry.document.body.is_empty()
+                || !entry.document.fields.is_empty() {
+                return .Err("disk store clear operation carries a document")
+            }
+            idx.clear()
+        } else {
+            return .Err("disk store segment has unknown operation: ${entry.op}")
+        }
+    }
+    .Ok(true)
+}
+
+fn open_store(dir: str, manifest: ManifestPayload) -> Result<DiskStore, str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let idx = Index.with_stemming(manifest.k1, manifest.b,
+        manifest.stopwords, manifest.stemming)
+    let head = manifest.base.clone()
+    let next_seq: u64 = 1
+    for ref in manifest.segments {
+        let path = disk_join(dir, ref.file)
+        if !disk_is_regular(path) {
+            return .Err("disk store segment is missing or not a regular file: ${ref.file}")
+        }
+        let bytes = try {
+            std.sys.Fs.read_regular_bounded(path, MAX_INDEX_JSON_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("disk store segment is missing or unreadable: ${ref.file}")
+        }
+        if bytes.len() != ref.bytes {
+            return .Err("disk store segment size mismatch: ${ref.file}")
+        }
+        let text = try { bytes.to_str()? } catch {
+            std.Malformed { .. } => return .Err("disk store segment is not utf-8: ${ref.file}")
+        }
+        if !json_shape_ok(text, 9) {
+            return .Err("disk store segment has unknown or duplicate fields: ${ref.file}")
+        }
+        let parsed = try std.json.decode<SegmentChecked>(text)
+        if parsed is .Err(_) {
+            return .Err("disk store segment is malformed: ${ref.file}")
+        }
+        let data = match parsed {
+            .Ok(v) => v,
+            .Err(_) => SegmentChecked {
+                version: 0, seq: 0, base: "",
+                ops: Vec.new<SegmentOp>(), checksum: "",
+            },
+        }
+        if data.version != DISK_FORMAT_VERSION {
+            return .Err("unsupported disk segment format version: ${data.version}")
+        }
+        if data.seq != ref.seq {
+            return .Err("disk store segment sequence mismatch: ${ref.file}")
+        }
+        if data.base != head {
+            return .Err("disk store segment chain is broken: ${ref.file}")
+        }
+        if data.ops.len() != ref.ops {
+            return .Err("disk store segment operation count mismatch: ${ref.file}")
+        }
+        let payload = SegmentPayload {
+            version: data.version,
+            seq: data.seq,
+            base: data.base.clone(),
+            ops: data.ops.clone(),
+        }
+        let checksum = segment_checksum(payload)
+        if data.checksum != checksum || ref.checksum != checksum {
+            return .Err("disk store segment checksum mismatch: ${ref.file}")
+        }
+        let replayed = replay_segment(mut idx, payload)
+        if replayed is .Err(msg) { return .Err(msg.clone()) }
+        head = checksum
+        next_seq = ref.seq + 1
+    }
+    .Ok(DiskStore {
+        dir: dir.clone(),
+        generation: manifest.generation,
+        next_seq: next_seq,
+        head: head,
+        base: manifest.base.clone(),
+        segments: manifest.segments.clone(),
+        index: idx,
+        pending: Vec.new<SegmentOp>(),
+    })
+}
+
+// Create a new store. Refuses a directory that already holds a
+// manifest or any other file: adopting a foreign directory as
+// a store would be a silent data-loss path.
+pub fn DiskStore.create(dir: str, k1: f64, b: f64, stopwords: bool,
+    stemming: bool) -> Result<DiskStore, str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let problem = disk_dir_problem(dir)
+    if !problem.is_empty() { return .Err(problem) }
+    if !valid_k1(k1) { return .Err("k1 must be finite and in (0, 10]") }
+    if !valid_b(b) { return .Err("b must be finite and in [0, 1]") }
+    let root = disk_normalize_dir(dir)
+    std.sys.Fs.make_dir_all(root)?
+    let lock = std.sys.Fs.lock_path(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let entries = std.sys.Fs.list(root)?
+    if !entries.is_empty() {
+        return .Err("disk store directory is not empty")
+    }
+    let base = disk_genesis(k1, b, stopwords, stemming)
+    let manifest = ManifestPayload {
+        version: DISK_FORMAT_VERSION,
+        generation: 0,
+        k1: k1,
+        b: b,
+        stopwords: stopwords,
+        stemming: stemming,
+        base: base.clone(),
+        segments: Vec.new<SegmentRef>(),
+    }
+    std.sys.Fs.write_atomic(disk_join(root, "MANIFEST"),
+        std.bytes.of_str(manifest_text(manifest)))?
+    .Ok(DiskStore {
+        dir: root.clone(),
+        generation: 0,
+        next_seq: 1,
+        head: base.clone(),
+        base: base,
+        segments: Vec.new<SegmentRef>(),
+        index: Index.with_stemming(k1, b, stopwords, stemming),
+        pending: Vec.new<SegmentOp>(),
+    })
+}
+
+// Open an existing store, verifying and replaying every
+// segment. A missing manifest is an error here; use create
+// for a new store so the two intents never blur.
+pub fn DiskStore.open(dir: str) -> Result<DiskStore, str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let problem = disk_dir_problem(dir)
+    if !problem.is_empty() { return .Err(problem) }
+    let root = disk_normalize_dir(dir)
+    let lock = try { std.sys.Fs.lock_path(root)? } catch {
+        std.sys.IoError { .. } => return .Err("disk store directory is missing or unreadable")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let manifest = match read_manifest(root)? {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    open_store(root, manifest)?
+}
+
+pub fn DiskStore.generation(store: DiskStore) -> u64 { store.generation }
+pub fn DiskStore.segment_count(store: DiskStore) -> u64 {
+    store.segments.len()
+}
+pub fn DiskStore.pending_count(store: DiskStore) -> u64 {
+    store.pending.len()
+}
+pub fn DiskStore.doc_count(store: DiskStore) -> u64 {
+    store.index.doc_count()
+}
+
+// A snapshot copy of the current (committed plus pending)
+// index. Mutating the copy does not touch the store; use the
+// store add/remove forms so operations are recorded.
+pub fn DiskStore.index(store: DiskStore) -> Index {
+    store.index.clone()
+}
+
+pub fn DiskStore.search(store: DiskStore, q: Query) -> SearchResult {
+    store.index.search(q)
+}
+
+pub fn DiskStore.search_authorized(store: DiskStore,
+    context: AccessContext, q: Query) -> SearchResult {
+    store.index.search_authorized(context, q)
+}
+
+// Record-and-apply mutations. Validation runs in the index
+// first; a rejected operation records nothing. Pending
+// operations are visible in this session and durable only
+// after commit; reopening without commit discards them.
+pub fn DiskStore.add(mut store: DiskStore, d: Document) -> Result<u64, str> {
+    if store.pending.len() >= MAX_SEGMENT_OPS {
+        return .Err("disk store pending operations exceed MAX_SEGMENT_OPS; commit first")
+    }
+    let added = store.index.add(d)
+    if added is .Err(msg) { return .Err(msg.clone()) }
+    store.pending.push(SegmentOp { op: "add", document: d.clone() })
+    added
+}
+
+pub fn DiskStore.add_all(mut store: DiskStore,
+    docs: Vec<Document>) -> Result<u64, str> {
+    if docs.len() > MAX_SEGMENT_OPS - store.pending.len() {
+        return .Err("disk store pending operations exceed MAX_SEGMENT_OPS; commit first")
+    }
+    let added = store.index.add_all(docs)
+    if added is .Err(msg) { return .Err(msg.clone()) }
+    for d in docs {
+        store.pending.push(SegmentOp { op: "add", document: d.clone() })
+    }
+    added
+}
+
+pub fn DiskStore.remove(mut store: DiskStore, id: str) -> bool {
+    if store.pending.len() >= MAX_SEGMENT_OPS { return false }
+    if !store.index.remove(id) { return false }
+    store.pending.push(SegmentOp {
+        op: "remove", document: doc(id, "", ""),
+    })
+    true
+}
+
+pub fn DiskStore.clear(mut store: DiskStore) -> Result<bool, str> {
+    if store.pending.len() >= MAX_SEGMENT_OPS {
+        return .Err("disk store pending operations exceed MAX_SEGMENT_OPS; commit first")
+    }
+    store.index.clear()
+    store.pending.push(SegmentOp {
+        op: "clear", document: doc("", "", ""),
+    })
+    .Ok(true)
+}
+
+// Commit pending operations as one new segment. The segment
+// file is written atomically first, then the manifest
+// atomically: the manifest is the commit point. With nothing
+// pending, commit is a no-op success. Refuses when the store
+// on disk moved since open (another writer committed), when
+// the segment cap is reached (compact first), or when the
+// encoded segment exceeds the size bound -- in every refusal
+// the pending operations stay pending and nothing is written
+// past an orphan segment the manifest never references.
+pub fn DiskStore.commit(mut store: DiskStore) -> Result<u64, str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if store.pending.is_empty() { return .Ok(store.generation) }
+    if store.segments.len() >= MAX_SEGMENTS {
+        return .Err("disk store segment cap reached; compact first")
+    }
+    let lock = std.sys.Fs.lock_path(store.dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let current = match read_manifest(store.dir)? {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    if current.generation != store.generation
+        || current.segments.len() != store.segments.len() {
+        return .Err("disk store changed since open; reopen before committing")
+    }
+    let payload = SegmentPayload {
+        version: DISK_FORMAT_VERSION,
+        seq: store.next_seq,
+        base: store.head.clone(),
+        ops: store.pending.clone(),
+    }
+    let text = segment_text(payload)
+    if text.len() > MAX_INDEX_JSON_BYTES {
+        return .Err("disk store segment exceeds the size bound; commit in smaller batches")
+    }
+    let checksum = segment_checksum(payload)
+    let file = segment_file(store.next_seq)
+    if !disk_absent_or_regular(disk_join(store.dir, file))
+        || !disk_is_regular(disk_join(store.dir, "MANIFEST")) {
+        return .Err("disk store path is not a regular file; refusing to write")
+    }
+    std.sys.Fs.write_atomic(disk_join(store.dir, file),
+        std.bytes.of_str(text))?
+    let segments = store.segments.clone()
+    segments.push(SegmentRef {
+        file: file,
+        seq: store.next_seq,
+        ops: store.pending.len(),
+        bytes: text.len(),
+        checksum: checksum.clone(),
+    })
+    let manifest = ManifestPayload {
+        version: DISK_FORMAT_VERSION,
+        generation: store.generation + 1,
+        k1: store.index.k1_value(),
+        b: store.index.b_value(),
+        stopwords: store.index.stopwords_enabled(),
+        stemming: store.index.stemming_enabled(),
+        base: store.base.clone(),
+        segments: segments.clone(),
+    }
+    std.sys.Fs.write_atomic(disk_join(store.dir, "MANIFEST"),
+        std.bytes.of_str(manifest_text(manifest)))?
+    store.segments = segments
+    store.generation = store.generation + 1
+    store.next_seq = store.next_seq + 1
+    store.head = checksum
+    store.pending = Vec.new<SegmentOp>()
+    .Ok(store.generation)
+}
+
+// Rewrite the live documents as a single snapshot segment and
+// drop every older segment from the manifest. Pending
+// operations are folded into the snapshot, so compact also
+// commits. The snapshot chains to the previous head and the
+// manifest base becomes that head, preserving the chain rule
+// for the first segment. Old segment files are removed after
+// the manifest commit point, best-effort: a leftover is an
+// unreferenced orphan, never replayed.
+pub fn DiskStore.compact(mut store: DiskStore) -> Result<u64, str>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lock = std.sys.Fs.lock_path(store.dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let current = match read_manifest(store.dir)? {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    if current.generation != store.generation
+        || current.segments.len() != store.segments.len() {
+        return .Err("disk store changed since open; reopen before compacting")
+    }
+    let ops = Vec.new<SegmentOp>()
+    let i: u64 = 0
+    loop {
+        if i >= store.index.docs.len() { break }
+        if store.index.alive[i] {
+            ops.push(SegmentOp {
+                op: "add", document: store.index.docs[i].clone(),
+            })
+        }
+        i = i + 1
+    }
+    if ops.len() > MAX_SEGMENT_OPS {
+        return .Err("disk store snapshot exceeds MAX_SEGMENT_OPS")
+    }
+    let payload = SegmentPayload {
+        version: DISK_FORMAT_VERSION,
+        seq: store.next_seq,
+        base: store.head.clone(),
+        ops: ops.clone(),
+    }
+    let text = segment_text(payload)
+    if text.len() > MAX_INDEX_JSON_BYTES {
+        return .Err("disk store snapshot exceeds the size bound")
+    }
+    let checksum = segment_checksum(payload)
+    let file = segment_file(store.next_seq)
+    if !disk_absent_or_regular(disk_join(store.dir, file))
+        || !disk_is_regular(disk_join(store.dir, "MANIFEST")) {
+        return .Err("disk store path is not a regular file; refusing to write")
+    }
+    std.sys.Fs.write_atomic(disk_join(store.dir, file),
+        std.bytes.of_str(text))?
+    let segments: Vec<SegmentRef> = [SegmentRef {
+        file: file,
+        seq: store.next_seq,
+        ops: ops.len(),
+        bytes: text.len(),
+        checksum: checksum.clone(),
+    }]
+    let manifest = ManifestPayload {
+        version: DISK_FORMAT_VERSION,
+        generation: store.generation + 1,
+        k1: store.index.k1_value(),
+        b: store.index.b_value(),
+        stopwords: store.index.stopwords_enabled(),
+        stemming: store.index.stemming_enabled(),
+        base: store.head.clone(),
+        segments: segments.clone(),
+    }
+    std.sys.Fs.write_atomic(disk_join(store.dir, "MANIFEST"),
+        std.bytes.of_str(manifest_text(manifest)))?
+    let old_segments = store.segments.clone()
+    store.base = store.head.clone()
+    store.segments = segments
+    store.generation = store.generation + 1
+    store.next_seq = store.next_seq + 1
+    store.head = checksum
+    store.pending = Vec.new<SegmentOp>()
+    for ref in old_segments {
+        let _ = try {
+            std.sys.Fs.remove(disk_join(store.dir, ref.file))?; true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    .Ok(store.generation)
 }

@@ -4,6 +4,8 @@
 a five-document catalog in English and Indonesian, then runs an exact
 search with facets, a require-all search, prefix and fuzzy searches,
 a filtered search, prefix suggestions, paging, a JSON round trip,
+per-document authorized search (public vs unauthorized principal),
+a stemming search,
 and saving then loading the index file (`bloodstack-search-index.json`
 in the working directory).
 
@@ -39,6 +41,11 @@ blood page 2: total=2
 after json round trip: total=2
   d1 score=1.4871579726431332 Blood language guide
   d3 score=1.4595953248799782 Panduan bahasa Blood
+authorized public blood: total=1
+  d1 score=0.48684658414916765 Blood language guide
+authorized mallory blood: total=0
+stemming rank: total=1
+  s1 score=0.48684658414916765 Ranking notes
 loaded from file: documents=5 d1=Blood language guide
 ```
 

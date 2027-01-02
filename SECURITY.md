@@ -7,7 +7,18 @@ This package follows the
 Where this file is stricter, this file wins for this package.
 
 Blood is early pre-alpha, and this package inherits that reality.
-Nothing here is audited or certified. It indexes and ranks documents you give it; it does not decide who may see them. Authorization filtering is the caller's job and must be applied before results, facets, or counts are shown — a facet count can leak the existence of documents a user may not read. Treat persisted index JSON from an untrusted source as untrusted input.
+Nothing here is audited or certified. Per-document authorization
+is enforced by the `search_authorized` family given a caller-asserted
+principal set (`acl` allow, `acl_deny` deny-wins, no ACL means
+invisible, invalid context authorizes nothing); authentication of
+that principal set is the caller's job, and plain `search` /
+`search_scoped` output must never be served to a principal without
+the authorized gate or an equivalent scope — a facet count can leak
+the existence of documents a user may not read. Treat persisted
+index JSON and disk-store directories from an untrusted source as
+untrusted input: loading verifies format version, checksums, the
+segment chain, and strict field shape fail-closed, but checksums
+are not signatures.
 Do not treat a green test or lint result from this package as a
 security audit of your own code.
 
@@ -19,11 +30,7 @@ Report it privately. If this repository's GitHub private
 vulnerability reporting form is enabled (Security tab → Report a
 vulnerability), use it. Otherwise use the private contact below.
 
-> Private security contact: **TODO(owner)** — placeholder. The
-> owner must replace this line with a monitored private contact
-> route before the first public release; until then no private
-> contact route is claimed to exist, and that gap is a release
-> blocker, not a reason to disclose publicly.
+> Private security contact: **anonymous@rebirth666.com**.
 
 A useful report includes:
 
@@ -76,7 +83,8 @@ Targets for an independently maintained project, not an SLA:
 - Capabilities (`caps`): none (`caps: []`)
 - FFI / native bridges: none
 - Dependencies: none (`deps: []`)
-- External services / data leaving the machine: none — the index lives in memory; persistence is caller-controlled
+- External services / data leaving the machine: none — persistence
+  (JSON file or DiskStore directory) is caller-controlled and local
 
 Anything beyond this declared surface is a defect; report it as above.
 

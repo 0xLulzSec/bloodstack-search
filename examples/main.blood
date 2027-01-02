@@ -7,7 +7,8 @@ namespace bloodstack_search
 fn catalog() -> Vec<Document> {
     [
         doc("d1", "Blood language guide", "Ownership, effects and failures in Blood programs, with worked examples.")
-            .with_field("kind", "guide").with_field("lang", "en"),
+            .with_field("kind", "guide").with_field("lang", "en")
+            .with_field("acl", "public"),
         doc("d2", "Search ranking notes", "BM25 ranking over an inverted index: term frequency, document length, saturation.")
             .with_field("kind", "notes").with_field("lang", "en"),
         doc("d3", "Panduan bahasa Blood", "Kepemilikan dan efek dalam program Blood, dengan contoh lengkap.")
@@ -48,6 +49,13 @@ fn example() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Ma
     if restored is .Ok(back) {
         show("after json round trip", back.search(query("blood")))?
     }
+    show("authorized public blood",
+        idx.search_authorized(access([PUBLIC_PRINCIPAL]), query("blood")))?
+    show("authorized mallory blood",
+        idx.search_authorized(access(["mallory"]), query("blood")))?
+    let stemmed = Index.with_stemming(1.2, 0.75, true, true)
+    let _ = stemmed.add(doc("s1", "Ranking notes", "ranked results"))
+    show("stemming rank", stemmed.search(query("rank")))?
     idx.save("bloodstack-search-index.json")?
     let loaded = Index.load("bloodstack-search-index.json")?
     if loaded is .Ok(back) {

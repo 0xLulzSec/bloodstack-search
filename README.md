@@ -2,8 +2,9 @@
 
 Full-text search in pure **Blood Lang**: an inverted index with BM25
 ranking, prefix and fuzzy term expansion, exact-match filters, facet
-counts, and JSON persistence. No dependencies and no FFI — the index
-lives in memory, and a saved file rebuilds it exactly.
+counts, optional deterministic stemming, per-document authorization,
+JSON persistence, and a segmented on-disk store with incremental
+commits. No dependencies and no FFI.
 
 ## Quick start
 
@@ -29,7 +30,9 @@ cd examples && blood run
 blood test
 ```
 
-No release tag exists yet for this package (local development version 0.1.1), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+The latest release is v0.1.2; this tree is the unreleased 0.2.0
+development version. Clone the repository next to your project and
+vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_search", source: .Path { path: "../bloodstack-search" }, caps: [] }
@@ -43,7 +46,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-search"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -128,8 +131,19 @@ strings use `edit_distance_bounded(a, b, cap)`, which returns
 table is built. A small English
 stopword list (`the`, `and`, `of`, …) is dropped from documents and
 queries by default; `Index.with_params(k1, b, false)` keeps every
-token. No stemming is applied: `rank` and `ranking` are different
-terms until prefix expansion connects them.
+token. Stemming is opt-in per index:
+`Index.with_stemming(k1, b, stopwords, true)` stems documents and
+queries on both sides with `stem()`, a deterministic English
+Porter-inspired lite stemmer (pure function, no dictionary or
+locale; `ranking`/`rankings`/`ranked` conflate to `rank`,
+`studies`/`study` to `studi`, protected `class`/`status`/`analysis`
+stay whole, and terms with digits or non-ASCII letters are returned
+unchanged rather than mangled). The default index does not stem:
+`rank` and `ranking` are different terms until prefix expansion
+connects them. The stemming choice is recorded in persistence
+format v3 and in the disk-store manifest, so a reopened index stems
+exactly as it was built; toggling the public field after
+construction cannot desync queries from postings.
 
 ## Ranking
 
@@ -227,7 +241,27 @@ snapshot), and after the first budget abort later expansions skip
 the shared-trie walk entirely instead of each paying a fresh
 flooded walk plus a fresh fallback recompute.
 
-The index has no authorization of its own. For multi-tenant data use
+Per-document authorization is built in. A document names its
+readers in `acl` fields and explicit denials in `acl_deny` fields;
+`idx.search_authorized(access(["alice", "team-eng"]), query)`,
+`suggest_authorized`, `doc_count_authorized`,
+`avg_doc_len_authorized`, `document_frequency_authorized`, and
+`get_authorized` enforce it fail-closed: a document is visible only
+when an `acl` value names one of the context principals and no
+`acl_deny` value does (deny wins), a document with no `acl` field is
+visible to nobody through the authorized forms, and public documents
+must say `acl = "public"` and be served only to a context that
+deliberately includes `PUBLIC_PRINCIPAL`. Hits, totals, facets,
+suggestions, prefix/fuzzy expansion, and BM25 statistics are computed
+over visible documents only — exactly as in an index of those
+documents alone — ACL values are never indexed as terms, query
+filters or facets on ACL fields fail closed (co-membership oracle),
+an empty/invalid/oversized principal set authorizes nothing, and a
+denied document is indistinguishable from a missing one in
+`get_authorized`. Authentication (proving the caller is those
+principals) remains the caller's job; never serve plain `search`
+output to a principal without this gate or an equivalent scope.
+For single-tenant-field data, scoped search remains available: use
 `idx.search_scoped(field("tenant", id), query)`,
 `idx.suggest_scoped(field("tenant", id), prefix, limit)`,
 `idx.document_frequency_scoped(field("tenant", id), term)`,
@@ -247,15 +281,16 @@ computed inside the scope only (maintained incrementally per
 field value), so scoped scores, ranking, totals, facets, and
 suggestions are exactly what an index of that tenant alone would
 produce — another tenant's corpus cannot move them or be probed
-through them. One honest limit remains: exact scoped
-expansion/suggestion may still have to walk past other tenants'
-terms in the prefix or edit neighborhood (trie nodes only — the
-per-term count/scoring cost follows the smaller side, above), so
-its cost is not fully isolated. `document_frequency`, `doc_count`, `term_count`, and
+through them. Authorized expansion/suggestion builds its
+vocabulary snapshot from visible documents only, so its cost
+follows the authorized corpus; scoped trie walks carry the work
+budget described above and fall back to the scope's own terms.
+`document_frequency`, `doc_count`, `term_count`, and
 `avg_doc_len` are global statistics — never expose them to a
-tenant; use the `_scoped` forms. For hard cost isolation, use
-one index per tenant. Do not index secret fields — field values
-are searchable and facetable.
+tenant or principal; use the `_scoped` or `_authorized` forms.
+Do not index secret fields — field values (other than the reserved
+`acl`/`acl_deny`, which are never indexed) are searchable and
+facetable.
 
 `idx.suggest(prefix, limit)` returns vocabulary terms with that
 prefix, most frequent first (limit clamped to `MAX_SUGGEST_LIMIT`),
@@ -267,8 +302,11 @@ statistics.
 
 `idx.to_json()` / `Index.from_json(text)` and the file forms
 `idx.save(path)` / `Index.load(path)` store the documents plus the
-ranking parameters (`k1`, `b`, stopwords) under format version 2,
-with a BLAKE3 checksum over the canonical payload. Loading rebuilds
+ranking parameters (`k1`, `b`, stopwords, stemming) under format
+version 3, with a BLAKE3 checksum over the canonical payload.
+Checksummed version 2 files still load (stemming off); flipping
+the stemming flag or renumbering the version breaks the checksum,
+so a stemming index cannot be silently downgraded. Loading rebuilds
 the postings from the documents, so a stored file can never disagree
 with the index built from it, and scores after a round trip are
 identical. Malformed JSON, an unknown format version, a checksum
@@ -294,7 +332,7 @@ checksum detects corruption and casual tampering, not a determined
 rewrite: anyone who can edit the file can recompute it. When the
 file crosses a trust boundary, opt in to signed persistence —
 `idx.to_json_signed(key)` / `Index.from_json_signed(text, key)`
-(and `save_signed` / `load_signed`) wrap the exact v2 payload in
+(and `save_signed` / `load_signed`) wrap the exact payload in
 an HMAC-SHA256 envelope under a caller-supplied key of at least
 `MIN_SIGNING_KEY_BYTES` (32) bytes of CSPRNG material.
 Verification pins the envelope version and algorithm, compares
@@ -305,6 +343,42 @@ refused. HMAC is symmetric — every verifier can also sign — so
 keep the key in a secret store and do not reuse it elsewhere.
 Either way the file contains every document in full, so treat it
 as sensitive data.
+
+### Segmented on-disk store
+
+`DiskStore` is the durable, incremental form: a directory holding a
+`MANIFEST` plus immutable segment files (`seg-<seq>.json`).
+
+```blood
+let store = DiskStore.create("index-store", 1.2, 0.75, true, true)?
+let _ = store.add(doc("a", "Ranking", "ranked results")
+    .with_field("acl", "alice"))
+let _ = store.commit()?          // one new segment, manifest swap
+let back = DiskStore.open("index-store")?   // verify + replay
+let _ = back.search_authorized(access(["alice"]), query("rank"))
+let _ = back.compact()?         // one snapshot segment
+```
+
+Each commit appends exactly one segment carrying only the
+operations since the last commit (add/remove/clear, in order) and
+then atomically replaces the manifest; the manifest replacement is
+the commit point, so a crash before it leaves an unreferenced
+orphan segment that open ignores and the next commit overwrites.
+`compact()` rewrites the live documents as one snapshot segment.
+Open verifies fail-closed: manifest and segment format versions
+and BLAKE3 checksums, the segment checksum chain, exact
+`seg-<seq>.json` names with strictly increasing sequence, bounded
+segment count/operations/bytes, no unknown or duplicate JSON
+fields at any level, and every operation replaying cleanly — a
+missing, truncated, reordered, or rewritten segment is an error,
+never a partial index. Commit and compact re-read the manifest
+under a directory lock and refuse when the store moved since open
+(no lost update between writers). `create` refuses a non-empty
+directory and `open` refuses a missing manifest, so the two
+intents never blur. Checksums detect corruption and casual
+tampering, not a determined rewrite with recomputed checksums;
+segment files contain every document in full, so treat the
+directory as sensitive data.
 
 ## Benchmark
 
@@ -375,15 +449,16 @@ scans fails tests rather than merely slowing a benchmark.
 
 ## Scope
 
-The index is an in-memory structure for one process: documents are
-held whole, removal and replacement are incremental (proportional
-to the document, with slot and trie-node reuse under churn), and
-persistence is a single JSON document rather than an incremental
-on-disk format. That fits catalogs, documentation sets, and embedded
-search up to the size where holding the corpus in memory stops being
-reasonable. The `MAX_*` quotas bound untrusted documents and queries
-within that model; they are not a substitute for per-tenant indexes
-or `search_scoped` where tenants must not see each other's data.
+Search execution is in-memory for one process: documents are held
+whole (bounded by `MAX_DOCS`), removal and replacement are
+incremental (proportional to the document, with slot and trie-node
+reuse under churn), and `DiskStore` provides durable incremental
+persistence whose segments are verified and replayed into memory at
+open — it is not a memory-mapped posting format, so the corpus
+still has to fit in memory while serving. Stemming is English-only
+and there is no CJK segmentation; scripts outside the fold table
+match exactly. The `MAX_*` quotas bound untrusted documents and
+queries within that model.
 
 ## License
 

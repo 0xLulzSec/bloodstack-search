@@ -38,7 +38,7 @@ fi
 # Calibration: fixed arithmetic loop in Blood itself (same binary,
 # same machine, bracketing the suite; the slower of the two runs is
 # the denominator, so a load burst overlapping either calibration
-# cannot shrink it). ~0.75 s idle on the pinned 0.0.28 toolchain
+# cannot shrink it). ~0.75 s idle on the pinned 0.0.29 toolchain
 # including compile. Observed suite/calibration ratios: ~1.1 idle
 # on 4 cores, ~2.3 single-core, <=2.7 under 12-way CPU oversubscribe;
 # the guard at 5 therefore keeps >=1.8x headroom over the worst
@@ -48,7 +48,7 @@ mkdir -p "$TMP/cal/cal"
 cat > "$TMP/cal/workspace.blood" <<'EOF'
 Workspace {
     members: ["cal"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 EOF
 cat > "$TMP/cal/cal/package.blood" <<'EOF'
@@ -116,7 +116,7 @@ rm -rf "$TMP/ws/bloodstack-search/.git"
 cat > "$TMP/ws/workspace.blood" <<'EOF'
 Workspace {
     members: ["consumer", "bloodstack-search"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 EOF
 cat > "$TMP/ws/consumer/package.blood" <<'EOF'
@@ -139,6 +139,9 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let _ = idx.add(bloodstack_search.doc("a", "delta", "one").with_field("tenant", "a"))
     if idx.doc_count() != 1 { return 1 }
     if idx.doc_count_scoped(bloodstack_search.field("tenant", "a")) != 1 { return 2 }
+    if idx.search_authorized(bloodstack_search.access(["alice"]),
+        bloodstack_search.query("delta")).total != 0 { return 5 }
+    if bloodstack_search.stem("rankings") != "rank" { return 6 }
     if !idx.remove("a") { return 3 }
     if idx.doc_count() != 0 || idx.contains("a") { return 4 }
     0
